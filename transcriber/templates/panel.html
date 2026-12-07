@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ru" class="{{ 'glass' if glass }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ name }}</title>
+<style>{% include "panel.css" %}</style>
+</head>
+<body data-s="idle"{% if intro %} data-intro{% endif %}>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-search" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 4 4"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 18 18"><rect x="6.5" y="2" width="5" height="8.5" rx="2.5"/><path d="M3.5 8.5a5.5 5.5 0 0 0 11 0M9 14v2.5"/></symbol>
+  <symbol id="i-file" viewBox="0 0 18 18"><path d="M4 2.5h6l4 4v9H4zM10 2.5v4h4"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 18 18"><path d="M2 5h7M13 5h3M2 13h3M9 13h7"/><circle cx="11" cy="5" r="2"/><circle cx="7" cy="13" r="2"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 18 18"><path d="M2 4.5h5l1.5 2H16v8H2z"/></symbol>
+  <symbol id="i-share" viewBox="0 0 18 18"><path d="M3 10v5h12v-5M9 11V2.5M5.5 6 9 2.5 12.5 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 18 18"><path d="M4 9h.01M9 9h.01M14 9h.01" stroke-width="2.6"/></symbol>
+  <symbol id="i-play" viewBox="0 0 18 18"><path d="M6 3.5v11l8.500-5.500z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 18 18"><path d="m4.5 4.5 9 9M13.5 4.5l-9 9"/></symbol>
+</defs></svg>
+
+<nav class="side" aria-label="Встречи">
+  <div class="brand">{% include "_mark.html" %}<b>{{ name }}</b></div>
+  <div class="rec" id="rec">
+    <button class="btn main start" data-kind="meeting" title="Ваш микрофон и звук компьютера"><i></i>Записать встречу</button>
+    <button class="btn small" data-kind="mic" title="Разговор рядом или телефон на громкой связи"><svg class="i"><use href="#i-mic"/></svg>Микрофон</button>
+    <button class="btn small" id="import" title="Голосовое, диктофон, запись созвона"><svg class="i"><use href="#i-file"/></svg>Из файла</button>
+    <input type="file" id="import-file" accept="audio/*,video/*,.ogg,.oga,.opus,.m4a,.mp3,.wav,.webm,.mp4" hidden>
+  </div>
+  <div class="live" id="live" hidden>
+    <div class="what" id="live-what"></div>
+    <div class="row"><span class="clock" id="live-clock">0:00</span><button class="btn" id="stop">Остановить</button></div>
+    <div class="levels"><b>Вы</b><span><i id="lv-mic"></i></span><b id="lv-sys-l">Собеседники</b><span id="lv-sys-b"><i id="lv-sys"></i></span></div>
+  </div>
+  <div class="notice" id="notice" role="status" hidden></div>
+  <div class="search"><svg class="i"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Поиск" aria-label="Поиск по встречам"></div>
+  <div class="scroll"><div id="queue"></div><div id="entries"></div></div>
+  <div class="foot">
+    <button class="btn" id="gear" aria-pressed="false"><svg class="i"><use href="#i-gear"/></svg>Настройки</button>
+    <button class="btn" id="folder" title="Открыть папку с записями"><svg class="i"><use href="#i-folder"/></svg>Папка</button>
+  </div>
+</nav>
+<main class="sheet" id="sheet"></main>
+
+<dialog id="share" aria-labelledby="share-t"><div class="sh">
+  <header><h1 id="share-t">Поделиться</h1><button class="btn square" id="share-x" aria-label="Закрыть"><svg class="i"><use href="#i-close"/></svg></button></header>
+  <div class="parts" id="parts"></div>
+  <textarea id="share-text" readonly aria-label="Текст, который уйдёт"></textarea>
+  <div class="go">
+    <button class="btn main" id="sh-copy">Скопировать текст</button>
+    <button class="btn" id="sh-file">Скопировать файл Word</button>
+    <button class="btn" id="sh-mail">Письмо</button>
+    <button class="btn" id="sh-reveal">Показать файл</button>
+  </div>
+  <p class="d">Файл Word вставляется вложением: откройте чат или письмо и нажмите Ctrl+V.</p>
+</div></dialog>
+<template id="intro-tpl"><div class="intro" role="img" aria-label="{{ name }}">{% include "_pen.html" %}</div></template>
+<div class="toast" id="toast" role="status"></div>
+<template id="mark-tpl">{% include "_mark.html" %}</template>
+<script>{% include "panel.js" %}</script>
+</body>
+</html>

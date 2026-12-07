@@ -1,0 +1,121 @@
+"""«Поделиться»: разбор встречи обычным текстом или документом Word.
+
+Word собирается вручную (это zip с XML), чтобы не тянуть зависимость ради
+заголовков, абзацев и списков.
+"""
+from __future__ import annotations
+
+import re
+import zipfile
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from .journal import parse_frontmatter, speakers
+
+PARTS = ("Кратко", "Решения", "Задачи", "Разговор")
+_TURN = re.compile(r"^\*\*(.+?)\*\* \(([\d:]+)\)\s*$")
+
+
+MONTHS = ("января февраля марта апреля мая июня июля августа сентября октября "
+          "ноября декабря").split()
+
+
+def _date(text: str) -> str:
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)(?: (\d\d:\d\d))?", text)
+    if not m or not 1 <= int(m[2]) <= 12:
+        return text
+    day = f"{int(m[3])} {MONTHS[int(m[2]) - 1]} {m[1]}"
+    return f"{day}, {m[4]}" if m[4] else day
+
+
+def _duration(text: str) -> str:
+    units = {"h": "ч", "m": "мин", "s": "с"}
+    return re.sub(r"0?(\d+)([hms])", lambda m: f"{m[1]} {units[m[2]]}", text)
+
+
+def collect(md: str, parts) -> dict:
+    """Транскрипт → заголовок, подпись и выбранные разделы [(название, строки)]."""
+    fm = parse_frontmatter(md)
+    body = md.split("\n---", 1)[1] if md.startswith("---") else md
+    found: dict[str, list[str]] = {p: [] for p in PARTS}
+    section, in_turns = None, False
+    for line in body.splitlines():
+        turn = _TURN.match(line)
+        if turn:
+            in_turns = True
+            found["Разговор"].append(f"{turn[1]} ({turn[2]}): ")
+        elif in_turns:
+            if line.strip():
+                found["Разговор"][-1] += line.strip() + " "
+        elif line.startswith("## "):
+            section = line[3:].strip()
+        elif line.startswith("- ") and section in found:
+            item = re.sub(r"^- (\[[ x]\] )?", "", line).replace("**", "")
+            found[section].append(item)
+    title = fm.get("title") or "Разговор"
+    info = [fm.get("source_app", ""), _date(fm.get("date", "")),
+            _duration(fm.get("duration", ""))]
+    people = fm.get("participants") or speakers(md)
+    return {"title": title, "info": ", ".join(x for x in info if x),
+            "people": ", ".join(people),
+            "sections": [(p, [x.strip() for x in found[p]])
+                         for p in PARTS if p in parts and found[p]]}
+
+
+def as_text(md: str, parts) -> str:
+    d = collect(md, parts)
+    out = [d["title"], d["info"]]
+    if d["people"]:
+        out.append(f"Участники: {d['people']}")
+    for name, items in d["sections"]:
+        out += ["", name]
+        out += items if name == "Разговор" else [f"• {x}" for x in items]
+    return "\n".join(out) + "\n"
+
+
+def _p(text: str, size: int = 22, bold: bool = False, before: int = 0,
+       after: int = 100, color: str = "", indent: bool = False) -> str:
+    # символы, запрещённые в XML, сделали бы файл нечитаемым для Word
+    text = escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text))
+    run = ("<w:b/>" if bold else "") + (f'<w:color w:val="{color}"/>' if color else "")
+    ind = '<w:ind w:left="360" w:hanging="240"/>' if indent else ""
+    return (f'<w:p><w:pPr><w:spacing w:before="{before}" w:after="{after}"/>{ind}</w:pPr>'
+            f'<w:r><w:rPr><w:rFonts w:ascii="Segoe UI" w:hAnsi="Segoe UI" w:cs="Segoe UI"/>'
+            f'{run}<w:sz w:val="{size}"/></w:rPr>'
+            f'<w:t xml:space="preserve">{text}</w:t></w:r></w:p>')
+
+
+def write_docx(md: str, parts, dst: Path) -> Path:
+    d = collect(md, parts)
+    body = [_p(d["title"], size=36, bold=True, after=60),
+            _p(d["info"], size=20, color="5A6B70", after=40)]
+    if d["people"]:
+        body.append(_p(f"Участники: {d['people']}", size=20, color="5A6B70"))
+    for name, items in d["sections"]:
+        body.append(_p(name, size=26, bold=True, before=320))
+        mark = {"Задачи": "☐ ", "Разговор": ""}.get(name, "• ")
+        body += [_p(mark + x, indent=bool(mark)) for x in items]
+    ns = "http://schemas.openxmlformats.org"
+    document = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<w:document xmlns:w="{ns}/wordprocessingml/2006/main"><w:body>'
+                + "".join(body) +
+                '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" '
+                'w:right="1134" w:bottom="1134" w:left="1134" w:header="709" '
+                'w:footer="709" w:gutter="0"/></w:sectPr></w:body></w:document>')
+    types = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             f'<Types xmlns="{ns}/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-'
+             'package.relationships+xml"/><Override PartName="/word/document.xml" '
+             'ContentType="application/vnd.openxmlformats-officedocument.'
+             'wordprocessingml.document.main+xml"/></Types>')
+    rels = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{ns}/package/2006/relationships"><Relationship Id="rId1" '
+            f'Type="{ns}/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/></Relationships>')
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("word/document.xml", document)
+    return dst

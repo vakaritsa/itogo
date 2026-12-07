@@ -1,0 +1,304 @@
+"""Грамотный текст и итоги разговора, как у диктовок вроде Willow Voice.
+
+Модель получает реплики с номерами и возвращает их же с теми же номерами:
+спикеры и таймкоды не может перепутать, а сбойный кусок просто остаётся
+как был. Исходник без правок кладётся в _raw/ рядом — из него же делается
+повторная обработка.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..cleanup import HALLUCINATIONS, norm_tokens
+from ..journal import clean_title, parse_frontmatter, rename_file, set_title
+from .llm import Chat, LLMError
+
+RAW_DIR = "_raw"
+CHUNK_CHARS = 3500          # ~1–1.5 тыс. токенов: влезает в минутный лимит с ответом
+SUMMARY_PART_CHARS = 14000
+MIN_SUMMARY_CHARS = 300     # «алло, да, перезвоню» итогов не требует
+KEEP_RATIO = 0.3            # ужал реплику сильнее — значит, выкинул смысл
+MERGE_MAX_CHARS = 450       # длиннее — оставляем отдельными абзацами со своим временем
+
+CLEAN_PROMPT = """Ты редактор расшифровок деловых разговоров на русском языке.
+Перепиши каждую реплику так, как её записал бы аккуратный секретарь:
+- убери слова-паразиты («ну», «вот», «как бы», «э-э»), повторы, оговорки и брошенные на полуслове начала фраз;
+- расставь пунктуацию и заглавные буквы, разбей на предложения;
+- исправь явно неверно распознанные слова, если правильное однозначно следует из контекста (например, «гуглтерия» → «бухгалтерия»);
+- термины и названия пиши так: {glossary};
+- реплики, которые целиком состоят из мусора распознавания («Продолжение следует...», «Субтитры сделал...», «Спасибо за просмотр»), верни пустой строкой.
+Строго нельзя: менять смысл, добавлять то, чего не было, объединять или переставлять реплики, пересказывать.
+Числа, суммы, даты, номера переписывай ровно как в исходнике, не пересчитывай и не толкуй; непонятное число оставь как есть.
+Ответ — JSON {{"turns": [{{"i": номер, "text": "..."}}]}} с теми же номерами, что во входе."""
+
+SUMMARY_PROMPT = """Ты помощник, который подводит итоги делового разговора на русском языке.
+По расшифровке составь JSON:
+{"title": "о чём разговор: 3–7 слов, как тема письма",
+ "summary": ["3–6 коротких пунктов, каждый — одна тема разговора"],
+ "decisions": ["о чём договорились, если договорились"],
+ "tasks": [{"who": "кто делает (как подписан в разговоре)", "what": "что сделать", "due": "срок, если назван, иначе пусто"}]}
+В title — главный предмет и компания или проект, если названы («Цены на кабель для Вектора»);
+без слов «разговор», «встреча», «обсуждение», без даты, без «Спикер 1». Если тем много — общая рамка и
+две главные («Планёрка: договор с Вектором, оплата склада»).
+Пропускай приветствия, прощания, «слышно ли меня» и прочие мелочи.
+Пиши только то, что прямо прозвучало. Числа и суммы — ровно как в тексте; год, месяц и единицы
+не добавляй, если их не произнесли. Людей называй ровно как они подписаны в расшифровке
+(«Вы», «Спикер 4», «Анна»), не переводи и не переименовывай. Пиши по-русски. Чего нет — пустой список."""
+
+MERGE_PROMPT = """Ниже итоги нескольких частей одного разговора в JSON. Объедини их в один JSON того же вида
+{"title": "...", "summary": [...], "decisions": [...], "tasks": [...]}: title — 3–7 слов о разговоре в целом; убери повторы, сохрани все разные решения и задачи,
+summary — 3–6 отдельных пунктов по главным темам, каждый пункт — одна тема в одно-два предложения,
+не склеивай темы через точку с запятой; мелочи (приветствия, «созвонимся через 10 минут») выбрось.
+Людей называй как во входе. Ничего не добавляй от себя."""
+
+
+@dataclass
+class Turn:
+    who: str
+    ts: str
+    text: str
+
+
+_TURN = re.compile(r"^\*\*(.+?)\*\* \(([\d:]+)\)\s*$")
+
+
+def parse(md: str) -> tuple[list[str], list[Turn]]:
+    """(строки YAML-шапки без ---, реплики). Итоги и заметки отбрасываются."""
+    fm: list[str] = []
+    body = md
+    if md.startswith("---"):
+        end = md.find("\n---", 3)
+        fm = md[3:end].strip("\n").splitlines()
+        body = md[end + 4:]
+    turns: list[Turn] = []
+    cur: Turn | None = None
+    for line in body.splitlines():
+        m = _TURN.match(line)
+        if m:
+            cur = Turn(m.group(1), m.group(2), "")
+            turns.append(cur)
+        elif cur is not None and line.strip() and not line.startswith(("## ", "> ")):
+            cur.text = f"{cur.text} {line.strip()}".strip()
+    return fm, turns
+
+
+def _is_junk(text: str) -> bool:
+    joined = " ".join(norm_tokens(text))
+    return not joined or any(joined == p or joined.startswith(p) and len(joined) < len(p) + 6
+                             for p in HALLUCINATIONS)
+
+
+def _chunks(turns: list[Turn]) -> list[list[int]]:
+    out, cur, size = [], [], 0
+    for i, t in enumerate(turns):
+        if cur and size + len(t.text) > CHUNK_CHARS:
+            out.append(cur)
+            cur, size = [], 0
+        cur.append(i)
+        size += len(t.text)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def clean_turns(turns: list[Turn], chat, glossary: list[str]) -> tuple[list[Turn], int]:
+    """Грамотные реплики. Возвращает (реплики, сколько кусков не удалось)."""
+    turns = [t for t in turns if not _is_junk(t.text)]
+    system = CLEAN_PROMPT.format(glossary=", ".join(glossary) or "как в исходнике")
+    texts = [t.text for t in turns]
+    failed = 0
+    for idx in _chunks(turns):
+        payload = {"turns": [{"i": i, "text": turns[i].text} for i in idx]}
+        try:
+            out = chat([{"role": "system", "content": system},
+                        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
+            got = {int(x["i"]): str(x.get("text", "")).strip()
+                   for x in out.get("turns", []) if "i" in x}
+        except (LLMError, ValueError, TypeError, AttributeError):
+            failed += 1
+            continue
+        for i in idx:
+            if i not in got:
+                continue                              # пропустил — оставляем как было
+            new, old = got[i], turns[i].text
+            if not new and len(old) > 40:
+                continue                              # выкинул настоящую реплику — не верим
+            if new and len(old) > 200 and len(new) < len(old) * KEEP_RATIO:
+                continue                              # пересказал вместо правки
+            # неразрывные дефисы и пробелы модели ломают поиск по тексту
+            texts[i] = new.replace("‑", "-").replace(" ", " ")
+    cleaned = [Turn(t.who, t.ts, txt) for t, txt in zip(turns, texts) if txt]
+    # после выброса мусора соседние реплики одного человека склеиваем
+    merged: list[Turn] = []
+    for t in cleaned:
+        if (merged and merged[-1].who == t.who
+                and len(merged[-1].text) + len(t.text) <= MERGE_MAX_CHARS):
+            merged[-1].text = f"{merged[-1].text} {t.text}"
+        else:
+            merged.append(Turn(t.who, t.ts, t.text))
+    return merged, failed
+
+
+def _as_text(turns: list[Turn]) -> str:
+    return "\n".join(f"{t.who} ({t.ts}): {t.text}" for t in turns)
+
+
+def _tidy(text: str) -> str:
+    """Неразрывные дефисы ломают поиск; «Speaker 4» — модель перевела подпись."""
+    text = str(text).replace("\u2011", "-").replace("\u00a0", " ").strip()
+    return re.sub(r"\bSpeaker[ _]?(\d+)", r"Спикер \1", text)
+
+
+def _norm_summary(d: dict) -> dict:
+    tasks = []
+    for t in d.get("tasks") or []:
+        if isinstance(t, dict) and str(t.get("what", "")).strip():
+            tasks.append({k: _tidy(t.get(k, "")) for k in ("who", "what", "due")})
+    return {"title": clean_title(_tidy(d.get("title") or "")),
+            "summary": [_tidy(x) for x in d.get("summary") or [] if str(x).strip()],
+            "decisions": [_tidy(x) for x in d.get("decisions") or [] if str(x).strip()],
+            "tasks": tasks}
+
+
+def summarize(turns: list[Turn], chat) -> dict | None:
+    text = _as_text(turns)
+    if len(text) < MIN_SUMMARY_CHARS:
+        return None
+    parts, cur = [], ""
+    for line in text.splitlines():
+        if cur and len(cur) + len(line) > SUMMARY_PART_CHARS:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    parts.append(cur)
+    results = [_norm_summary(chat([{"role": "system", "content": SUMMARY_PROMPT},
+                                   {"role": "user", "content": p}])) for p in parts]
+    if len(results) == 1:
+        return results[0]
+    return _norm_summary(chat([{"role": "system", "content": MERGE_PROMPT},
+                               {"role": "user", "content": json.dumps(results, ensure_ascii=False)}]))
+
+
+def render(fm: list[str], turns: list[Turn], summary: dict | None, model: str,
+           title: str = "") -> str:
+    people: list[str] = []
+    for t in turns:
+        if t.who not in people:
+            people.append(t.who)
+    head = [ln for ln in fm if not ln.startswith(("ai:", "participants:"))]
+    pos = next((i for i, ln in enumerate(head) if ln.startswith("project:")), len(head))
+    head.insert(pos, "participants: [" + ", ".join(f'"[[{p}]]"' for p in people) + "]")
+    head.append(f"ai: {model}")
+    out = ["---", *head, "---", ""]
+    if summary:
+        if summary["summary"]:
+            out += ["## Кратко", *[f"- {x}" for x in summary["summary"]], ""]
+        if summary["decisions"]:
+            out += ["## Решения", *[f"- {x}" for x in summary["decisions"]], ""]
+        if summary["tasks"]:
+            out.append("## Задачи")
+            for t in summary["tasks"]:
+                who = f"**{t['who']}** — " if t["who"] else ""
+                due = f" (до: {t['due']})" if t["due"] else ""
+                out.append(f"- [ ] {who}{t['what']}{due}")
+            out.append("")
+        out += ["## Разговор", ""]
+    if not turns:
+        out += ["> _Речь не распознана: на записи тишина или неразборчивый шум._", ""]
+    for t in turns:
+        out += [f"**{t.who}** ({t.ts})", "", t.text, ""]
+    md = "\n".join(out).rstrip() + "\n"
+    return set_title(md, title) if title else md
+
+
+def raw_path(path: Path) -> Path:
+    return Path(path).parent / RAW_DIR / Path(path).name
+
+
+def enhance_file(path: Path, chat, glossary: list[str] | None = None,
+                 with_summary: bool = True) -> dict:
+    """Переписывает транскрипт грамотно и с итогами; исходник — в _raw/."""
+    path = Path(path)
+    raw = raw_path(path)
+    if raw.exists():
+        source = raw.read_text(encoding="utf-8")          # повторная обработка — с нуля
+    else:
+        source = path.read_text(encoding="utf-8")
+        raw.parent.mkdir(exist_ok=True)
+        raw.write_text(source, encoding="utf-8")
+    fm, turns = parse(source)
+    cleaned, failed = clean_turns(turns, chat, glossary or [])
+    summary = None
+    if with_summary:
+        try:
+            summary = summarize(cleaned, chat)
+        except (LLMError, ValueError, TypeError, AttributeError):
+            failed += 1
+        try:
+            names = guess_names(cleaned, chat)
+        except (LLMError, ValueError, TypeError, AttributeError):
+            names = {}                      # подсказка, без неё всё работает
+        fm = [x for x in fm if not x.startswith("names:")]
+        if names:
+            fm.append("names: " + json.dumps(names, ensure_ascii=False))
+    model = "+".join(getattr(chat, "used", [])) or "llm"
+    # название, которое уже есть, не трогаем: его мог поправить человек
+    old = parse_frontmatter(path.read_text(encoding="utf-8")).get("title", "")
+    title = old or (summary or {}).get("title", "")
+    path.write_text(render(fm, cleaned, summary, model, title), encoding="utf-8")
+    if title and not old:
+        path = rename_file(path)
+    return {"path": path, "failed_chunks": failed, "turns": len(cleaned), "summary": summary is not None}
+
+
+TITLE_PROMPT = """Придумай название деловому разговору по его итогам: 3–7 слов, как тема письма.
+Главный предмет и компания или проект, если названы. Без слов «разговор», «встреча», «обсуждение»,
+без даты, без «Спикер 1». Если тем много — общая рамка и две главные. Ответ — JSON {"title": "..."}."""
+
+
+def name_file(path: Path, chat) -> Path:
+    """Название для транскрипта, обработанного до появления названий."""
+    md = Path(path).read_text(encoding="utf-8")
+    if parse_frontmatter(md).get("title"):
+        return Path(path)
+    body = md.split("\n---", 1)[-1].split("## Разговор")[0][:6000]
+    title = clean_title(_tidy(chat([{"role": "system", "content": TITLE_PROMPT},
+                                    {"role": "user", "content": body}]).get("title") or ""))
+    if not title:
+        return Path(path)
+    Path(path).write_text(set_title(md, title), encoding="utf-8")
+    return rename_file(path)
+
+
+NAMES_PROMPT = """В расшифровке разговора часть людей подписана «Спикер N». Определи их имена, только если
+это прямо следует из текста: человек сам назвался, или к нему обратились по имени и он сразу ответил.
+Имя, которое просто упомянули, не подходит. Сомневаешься — пропусти. «Вы» не называй.
+Ответ — JSON {"names": {"Спикер 1": "Имя"}}, имена в именительном падеже; никого — {"names": {}}."""
+
+
+def guess_names(turns: list[Turn], chat) -> dict[str, str]:
+    """Подсказки имён из самого разговора: «Анна, тебе вопрос» — «да, слушаю»."""
+    unnamed = {t.who for t in turns if re.fullmatch(r"Спикер \d+", t.who)}
+    if not unnamed:
+        return {}
+    got = chat([{"role": "system", "content": NAMES_PROMPT},
+                {"role": "user", "content": _as_text(turns)[:SUMMARY_PART_CHARS]}]).get("names")
+    out: dict[str, str] = {}
+    for who, name in (got.items() if isinstance(got, dict) else ()):
+        name = re.sub(r"[^\w .-]", "", str(name)).strip()[:40]
+        if who in unnamed and name and name not in out.values() and "Спикер" not in name:
+            out[who] = name
+    return out
+
+
+def make_chat(cfg) -> Chat:
+    return Chat(cfg.groq_api_key, list(getattr(cfg, "ai_models", None)
+                                       or ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]))
+
+
+def ai_allowed(cfg) -> bool:
+    return (bool(getattr(cfg, "ai_enabled", False)) and bool(cfg.groq_api_key)
+            and not cfg.always_on.privacy_mode)

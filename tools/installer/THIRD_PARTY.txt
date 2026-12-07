@@ -1,0 +1,6 @@
+Itogo включает сторонние программы под их собственными лицензиями.
+
+FFmpeg — GPL v3. Исходный код: https://ffmpeg.org/download.html
+  Сборка из пакета imageio-ffmpeg: https://github.com/imageio/imageio-ffmpeg
+Python — PSF License. https://www.python.org
+Лицензии библиотек Python лежат в python\Lib\site-packages\*.dist-info.

@@ -1,0 +1,372 @@
+"""Общее состояние приложения: живая запись, приёмка, подшитые транскрипты."""
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+from .capture.session import META, Session
+from .journal import list_entries
+
+
+COLLAPSE_SEC = 12        # столько без мыши — и панелька съезжает в точку
+DONE_SEC = 600           # столько висит «Итог готов», если его не тронули
+HOVER_SEC = 0.2          # мышь задержалась на точке, а не пролетела мимо
+
+
+class AppState:
+    def __init__(self, cfg, recorder=None, watcher=None, detect_fn=None):
+        self.cfg = cfg
+        self.recorder = recorder
+        self.watcher = watcher            # MeetingWatcher или None
+        self.detect_fn = detect_fn        # () -> название созвона или None
+        self.on_open_journal = None       # ставит супервизор: открыть окно журнала
+        self.on_show_toolbar = None       # показать панельку (повторный запуск)
+        self.detect_enabled = True        # выключается в настройках на лету
+        self._processing: str | None = None
+        self._enhancing: set[str] = set()      # rel транскриптов в ИИ-обработке
+        self._ai_errors: dict[str, str] = {}
+        self._renamed: dict[str, str] = {}     # файл получил название: было → стало
+        self._done: dict | None = None         # готовая встреча: rel, title, at
+        self._focus: str | None = None         # что открыть в журнале
+        self._meeting = {"app": None, "prompt": None}
+        self._lock = threading.Lock()
+        # панелька: закреплена кликом по трею / закрыта крестиком для события
+        self._toolbar_pinned = False
+        self._toolbar_closed = False
+        self._toolbar_hidden_for: str | None = None
+        self._toolbar_dot = False
+        self._toolbar_event: str | None = None
+        self._toolbar_touched: float | None = None
+        self._toolbar_hover_since: float | None = None
+
+    def set_processing(self, name: str | None) -> None:
+        with self._lock:
+            self._processing = name
+
+    # --- команды управления ---
+    def pause(self) -> None:
+        if self.recorder is not None:
+            self.recorder.pause()
+
+    def resume(self) -> None:
+        if self.recorder is not None:
+            self.recorder.resume()
+
+    def end_current(self) -> None:
+        if self.recorder is not None:
+            self.recorder.end_current_segment()
+
+    def start_recording(self, kind: str = "meeting",
+                        source_app: str | None = None) -> bool:
+        if self.recorder is None:
+            return False
+        if kind == "meeting" and source_app is None:
+            # запись кнопкой посреди созвона — программу всё равно знаем
+            with self._lock:
+                source_app = self._meeting.get("app")
+        return self.recorder.start_manual(kind, source_app=source_app)
+
+    def stop_recording(self) -> None:
+        if self.recorder is not None:
+            self.recorder.stop_manual()
+
+    def open_journal(self) -> None:
+        if self.on_open_journal is not None:
+            self.on_open_journal()
+
+    def show_toolbar(self) -> None:
+        self.toolbar_open()
+        if self.on_show_toolbar is not None:
+            self.on_show_toolbar()
+
+    # --- ИИ-обработка ---
+    def enhance(self, path: Path, enhance_fn=None, chat_fn=None) -> bool:
+        """Грамотный текст и итоги для готового транскрипта. Ошибки — в журнал."""
+        import logging
+
+        from .ai.enhance import ai_allowed, enhance_file, make_chat
+
+        path = Path(path)
+        root = Path(self.cfg.always_on.root).resolve()
+        rel = path.resolve().relative_to(root).as_posix()
+        if enhance_fn is None and not ai_allowed(self.cfg):
+            return False
+        with self._lock:
+            if rel in self._enhancing:
+                return False
+            self._enhancing.add(rel)
+            self._ai_errors.pop(rel, None)
+        try:
+            fn = enhance_fn or enhance_file
+            chat = chat_fn or make_chat(self.cfg)
+            res = fn(path, chat, list(getattr(self.cfg, "keyterms", []) or []),
+                     with_summary=getattr(self.cfg, "ai_summary", True))
+            new = res.get("path")
+            if new is not None and Path(new) != path:
+                new_rel = Path(new).resolve().relative_to(root).as_posix()
+                with self._lock:
+                    self._renamed[rel] = new_rel
+            else:
+                new_rel = rel
+            if res.get("failed_chunks"):
+                with self._lock:
+                    self._ai_errors[new_rel] = (f"часть текста не обработана "
+                                            f"({res['failed_chunks']}) — лимит модели")
+            return True
+        except Exception as e:
+            logging.exception("ИИ-обработка %s", rel)
+            with self._lock:
+                self._ai_errors[rel] = f"{type(e).__name__}: {e}"
+            return False
+        finally:
+            with self._lock:
+                self._enhancing.discard(rel)
+
+    # --- встреча готова ---
+    def finish(self, path: Path, analyze_fn=None) -> None:
+        """Транскрипт записан: ИИ-обработка, голоса, сообщение на панельке."""
+        import logging
+        import time
+
+        from . import voices
+        from .journal import parse_frontmatter
+
+        root = Path(self.cfg.always_on.root).resolve()
+        rel = Path(path).resolve().relative_to(root).as_posix()
+        self.enhance(path)                       # тихо пропустит, если ИИ выключен
+        with self._lock:
+            rel = self._renamed.get(rel, rel)
+        md = (root / rel).read_text(encoding="utf-8")
+        title = parse_frontmatter(md).get("title", "")
+        if title:                                # обрывки без темы не беспокоят
+            with self._lock:
+                self._done = {"rel": rel, "title": title, "at": time.monotonic()}
+        from .settings import local_models
+
+        if getattr(self.cfg, "voice_names", True) and (analyze_fn or local_models()):
+            session = voices.session_dir(self.cfg.always_on.archive_dir, md)
+            if session and not (analyze_fn or voices.analyze)(session, root / rel):
+                logging.info("голоса не посчитаны: нет локальных моделей или сбой")
+
+    def done(self) -> dict | None:
+        import time
+
+        with self._lock:
+            if self._done and time.monotonic() - self._done["at"] > DONE_SEC:
+                self._done = None
+            return dict(self._done) if self._done else None
+
+    def close_done(self, show: bool) -> None:
+        with self._lock:
+            done, self._done = self._done, None
+            if show and done:
+                self._focus = done["rel"]
+        if show and done:
+            self.open_journal()
+
+    def take_focus(self) -> str | None:
+        with self._lock:
+            rel, self._focus = self._focus, None
+            return self._renamed.get(rel, rel)
+
+    # --- приёмка: сбойные записи ---
+    def _pending_session(self, name: str) -> Session | None:
+        pending = Path(self.cfg.always_on.pending_dir).resolve()
+        d = (pending / name).resolve()
+        if d.parent != pending or not (d / META).exists():
+            return None
+        return Session(dir=d)
+
+    def retry_intake(self, name: str) -> bool:
+        """Сбойную запись — обратно в очередь, со свежим счётчиком попыток."""
+        s = self._pending_session(name)
+        if s is None or s.read_meta().get("state") != "failed":
+            return False
+        s.update_meta(state="ready", attempts=0, error=None, retry_at=None)
+        return True
+
+    def retry_all(self) -> int:
+        return sum(self.retry_intake(i["name"]) for i in self._intake()
+                   if i["state"] in ("failed", "waiting"))
+
+    def delete_intake(self, name: str, recycle_fn=None) -> bool:
+        """Запись из приёмки — в Корзину (кроме той, что пишется или считается)."""
+        from .winshell import to_recycle_bin
+
+        s = self._pending_session(name)
+        if s is None:
+            return False
+        with self._lock:
+            busy = name == self._processing
+        if busy or s.read_meta().get("state") == "recording":
+            return False
+        (recycle_fn or to_recycle_bin)(s.dir)
+        return True
+
+    # --- видимость панельки ---
+    def _toolbar_reason(self) -> str | None:
+        """Событие, ради которого панелька показывается сама."""
+        rec = self._recorder_status()
+        if rec.get("state") == "recording":
+            return f"rec:{rec.get('session')}"
+        with self._lock:
+            prompt = self._meeting.get("prompt")
+        if prompt:
+            return f"prompt:{prompt}"
+        done = self.done()
+        return f"done:{done['rel']}" if done else None
+
+    def toolbar_open(self) -> None:
+        """Клик по иконке трея или повторный запуск: показать и держать."""
+        self._toolbar_pinned = True
+        self._toolbar_closed = False
+        self._toolbar_dot = False
+        self._toolbar_touched = None          # отсчёт до точки — заново
+
+    def toolbar_close(self) -> None:
+        """Крестик: спрятать до следующего события (новая запись, новый созвон)."""
+        self._toolbar_pinned = False
+        self._toolbar_closed = True
+        self._toolbar_hidden_for = self._toolbar_reason()
+
+    def toolbar_visible(self) -> bool:
+        if self._toolbar_pinned:
+            return True
+        reason = self._toolbar_reason()
+        if reason is not None and reason != self._toolbar_hidden_for:
+            return True
+        mode = getattr(self.cfg.always_on, "toolbar_mode", "auto")
+        return mode == "always" and not self._toolbar_closed
+
+    def toolbar_view(self, hover: bool, now: float) -> str:
+        """full — панелька, dot — свёрнута в точку, hidden — не видна.
+
+        Сворачивается любая панелька, которой не касались. Новое событие, мышь
+        на точке или пропавший звук разворачивают обратно.
+        """
+        if not self.toolbar_visible():
+            self._toolbar_dot, self._toolbar_event = False, None
+            return "hidden"
+        event = self._toolbar_reason()
+        fault = bool(self._recorder_status().get("device_error"))
+        if fault or event != self._toolbar_event or (
+                self._toolbar_touched is None):
+            self._toolbar_event, self._toolbar_touched = event, now
+            self._toolbar_dot, self._toolbar_hover_since = False, None
+        elif self._toolbar_dot:
+            if not hover:
+                self._toolbar_hover_since = None
+            elif self._toolbar_hover_since is None:
+                self._toolbar_hover_since = now
+            elif now - self._toolbar_hover_since >= HOVER_SEC:
+                self._toolbar_dot, self._toolbar_touched = False, now
+        elif hover:
+            self._toolbar_touched = now
+        elif now - self._toolbar_touched >= COLLAPSE_SEC:
+            self._toolbar_dot, self._toolbar_hover_since = True, None
+        return "dot" if self._toolbar_dot else "full"
+
+    @property
+    def toolbar_is_dot(self) -> bool:
+        return self._toolbar_dot
+
+    # --- созвоны ---
+    def _recording(self) -> bool:
+        return self._recorder_status().get("state") == "recording"
+
+    def meeting_tick(self, now: float) -> None:
+        """Опрос детектора: обновить предложение, закончить запись после созвона."""
+        if self.watcher is None or self.detect_fn is None:
+            return
+        meeting = self.detect_fn() if self.detect_enabled else None
+        recording = self._recording()
+        if meeting and recording and hasattr(self.recorder, "name_source"):
+            self.recorder.name_source(meeting)    # созвон начался позже записи
+        st = self.watcher.tick(meeting, recording=recording, now=now)
+        if st["should_stop"]:
+            self.stop_recording()
+        with self._lock:
+            if st["meeting"] != self._meeting["app"] and (
+                    self._toolbar_hidden_for or "").startswith("prompt:"):
+                self._toolbar_hidden_for = None
+            self._meeting = {"app": st["meeting"], "prompt": st["prompt"]}
+
+    def accept_prompt(self) -> bool:
+        with self._lock:
+            app = self._meeting.get("prompt") or self._meeting.get("app")
+        ok = self.start_recording("meeting", source_app=app)
+        if ok and self.watcher is not None and app:
+            self.watcher.accepted(app)
+        with self._lock:
+            self._meeting["prompt"] = None
+        return ok
+
+    def dismiss_prompt(self) -> None:
+        if self.watcher is not None:
+            self.watcher.dismiss()
+        with self._lock:
+            self._meeting["prompt"] = None
+
+    # --- снимок состояния ---
+    def _recorder_status(self) -> dict:
+        if self.recorder is None:
+            return {"state": "idle", "session": None, "elapsed": 0.0,
+                    "source_app": None, "started": None, "paused": False}
+        return self.recorder.status()
+
+    def _intake(self) -> list[dict]:
+        pending = self.cfg.always_on.pending_dir
+        with self._lock:
+            processing = self._processing
+        out: list[dict] = []
+        if not Path(pending).exists():
+            return out
+        for d in sorted(Path(pending).iterdir()):
+            if not d.is_dir() or not (d / META).exists():
+                continue
+            try:
+                meta = Session(dir=d).read_meta()
+            except (json.JSONDecodeError, OSError):
+                continue
+            state = meta.get("state")
+            if state in ("recording", "done"):
+                continue                      # ещё пишется или уже расшифровано
+            if d.name == processing:
+                state = "processing"
+            elif state == "failed":
+                # ещё будет повтор (лимит, нет сети) — это ожидание, а не сбой
+                from .worker import MAX_ATTEMPTS
+                if int(meta.get("attempts", 0)) < MAX_ATTEMPTS:
+                    state = "waiting"
+            out.append({
+                "name": d.name,
+                "state": state,
+                "source_app": meta.get("source_app"),
+                "duration_sec": meta.get("duration_sec", 0.0),
+                "attempts": meta.get("attempts", 0),
+                "error": meta.get("error"),
+                "retry_at": meta.get("retry_at"),
+            })
+        return out
+
+    def _ai_status(self) -> dict:
+        with self._lock:
+            return {"working": sorted(self._enhancing), "errors": dict(self._ai_errors),
+                    "renamed": dict(self._renamed)}
+
+    def snapshot(self, full: bool = True) -> dict:
+        """full=False — без списка подшитых: панелька опрашивает каждую секунду."""
+        with self._lock:
+            meeting = dict(self._meeting)
+        return {
+            "toolbar_visible": self.toolbar_visible(),
+            "ai": self._ai_status(),
+            "meeting": meeting,
+            "done": self.done(),
+            "focus": self._focus,
+            "recorder": self._recorder_status(),
+            "intake": self._intake(),
+            "filed": list_entries(self.cfg.always_on.root) if full else [],
+            "output_dir": str(self.cfg.always_on.root),
+        }

@@ -1,0 +1,14 @@
+.venv/
+work/
+__pycache__/
+*.pyc
+*.16k.wav
+config.local.json
+config.json
+.impeccable/
+samples/_*.wav
+samples/*.16k.wav
+logs/
+*.exe
+voices.json
+dist/

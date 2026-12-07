@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>{{ name }}</title>
+<style>
+  :root { color-scheme:light dark; --bg:rgb(246 246 246/.96); --thin:rgb(250 250 250/.5); --fill:rgb(255 255 255/.7); --hover:#FFFFFF; --edge:rgb(0 0 0/.15); --shine:rgb(255 255 255/.9);
+    --text:#1B1B1B; --dim:#555555; --act:#1B1B1B; --on-act:#FFFFFF; --live:#C9190F; --warn:#7A4100;
+    --ease:cubic-bezier(.16,1,.3,1); }
+  @media (prefers-color-scheme:dark) { :root { --bg:rgb(40 40 40/.95); --thin:rgb(44 44 44/.42); --fill:rgb(255 255 255/.1); --hover:rgb(255 255 255/.2); --edge:rgb(255 255 255/.15); --shine:rgb(255 255 255/.2);
+    --text:#FFFFFF; --dim:#BDBDBD; --act:#F3F3F3; --on-act:#1B1B1B; --live:#FF8C82; --warn:#FFD487; } }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  html, body { margin:0; height:100%; background:transparent; color:var(--text); overflow:hidden; user-select:none;
+    font:14px/1.25 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; }
+  /* форма панельки: вся или круг со знаком в углу */
+  .shell { position:fixed; inset:0; display:flex; flex-direction:column; justify-content:flex-end; background:var(--bg);
+    clip-path:inset(0 round 8px); transition:clip-path .3s var(--ease), background-color .18s; }
+  .shell::after { content:""; position:absolute; inset:0; border:1px solid var(--edge); border-top-color:var(--shine);
+    border-radius:8px; pointer-events:none; transition:opacity .12s; }
+  body[data-glass] .shell { background:var(--thin); }
+  body[data-view="dot"] .shell { clip-path:inset(calc(100% - 36px) 0 0 calc(100% - 36px) round 18px); }
+  body[data-view="dot"] .shell::after { opacity:0; }
+  button { font:inherit; color:inherit; height:34px; padding:0 14px; border:1px solid var(--edge); border-radius:17px;
+    background:var(--fill); cursor:pointer; white-space:nowrap; transition:background-color .15s, scale .2s var(--ease); }
+  button:hover { background:var(--hover); }
+  button:active { scale:.96; }
+  button:focus-visible { outline:2px solid var(--act); outline-offset:1px; }
+  .yes { background:var(--act); color:var(--on-act); border-color:transparent; font-weight:600; }
+  .yes:hover { background:color-mix(in srgb, var(--act) 86%, var(--text)); }
+
+  /* панелька съезжает вправо и сжимается в знак */
+  .prompt, .bar { transition:opacity .16s, translate .28s var(--ease); }
+  body[data-view="dot"] .prompt, body[data-view="dot"] .bar { opacity:0; translate:36px 0; }
+  .dot { position:fixed; right:0; bottom:0; width:36px; height:36px; display:grid; place-items:center; opacity:0;
+    pointer-events:none; transition:opacity .16s; }
+  .dot .mark { height:19px; }
+  body[data-view="dot"] .dot { opacity:1; transition-delay:.1s; }
+  .mark { overflow:visible; flex:none; }
+  .mark rect { transition:translate .5s var(--ease), fill .3s; }
+  body[data-s="recording"] .mark rect:nth-child(2) { fill:#F0281E; translate:0 -12px; animation:beat 1.8s ease-in-out infinite; }
+  body[data-ask] .mark rect, body[data-s="work"] .mark rect { animation:step 1.8s ease-in-out infinite; }
+  body:is([data-ask],[data-s="work"]) .mark rect:nth-child(2) { animation-delay:.15s; }
+  body:is([data-ask],[data-s="work"]) .mark rect:nth-child(3) { animation-delay:.3s; }
+  body:is([data-ask],[data-s="work"]) .mark rect:nth-child(4) { animation-delay:.45s; }
+  @keyframes beat { 50% { opacity:.5; } }
+  @keyframes step { 30% { translate:0 -12px; } 60% { translate:0 0; } }
+
+  .prompt { display:none; align-items:center; gap:8px; height:52px; padding:6px 10px 0 18px; }
+  .prompt.on { display:flex; animation:rise .3s var(--ease); }
+  @keyframes rise { from { translate:0 10px; opacity:0; } }
+  .q { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .bar { display:flex; align-items:center; gap:6px; height:50px; padding:0 8px 0 0; flex:none; }
+  .grip { flex:1; min-width:0; height:100%; display:flex; align-items:center; gap:11px; padding-left:17px; cursor:move; }
+  .grip .mark { height:24px; }
+  .text { min-width:0; display:flex; flex-direction:column; }
+  .text span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #label { font-weight:600; }
+  #sub { font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  body[data-s="recording"] #sub { color:var(--live); font-size:14px; }
+  body[data-s="fault"] #label { color:var(--warn); cursor:pointer; }
+  .meters { display:none; gap:3px; align-items:flex-end; height:24px; flex:none; margin-left:auto; padding-right:6px; }
+  body[data-s="recording"] .meters { display:flex; }
+  .meter { width:5px; height:100%; background:var(--hover); position:relative; }
+  .meter i { position:absolute; inset:auto 0 0; height:0; background:#FFBF24; transition:height .12s linear; }
+  .meter.sys i { background:#38C1FF; }
+  .stop { display:none; background:#C9190F; border-color:transparent; color:#fff; font-weight:600; }
+  .stop:hover { background:#A5120A; }
+  body[data-s="recording"] .rec { display:none; }
+  body[data-s="recording"] .stop { display:inline-block; }
+  .icon { width:34px; padding:0; display:grid; place-items:center; }
+  .icon svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
+  .close { border-color:transparent; background:transparent; color:var(--dim); width:28px; }
+  @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+</style>
+</head>
+<body data-s="idle" data-view="dot">
+<div class="shell">
+  <div class="prompt" id="prompt" role="alert">
+    <span class="q" id="q">Идёт созвон. Записать?</span>
+    <button class="yes" id="yes" data-act="prompt/accept">Записать</button>
+    <button id="no" data-act="prompt/dismiss">Не сейчас</button>
+  </div>
+  <div class="bar">
+    <div class="grip pywebview-drag-region" title="Перетащить">
+      {% include "_mark.html" %}
+      <span class="text"><span id="label">Готов</span><span id="sub"></span></span>
+      <span class="meters" aria-hidden="true">
+        <span class="meter" id="m-mic" title="Вы"><i></i></span>
+        <span class="meter sys" id="m-sys" title="Собеседники"><i></i></span>
+      </span>
+    </div>
+    <button class="rec" data-kind="meeting" title="Ваш микрофон и звук компьютера">Встреча</button>
+    <button class="rec" data-kind="mic" title="Разговор рядом или телефон на громкой связи">Микрофон</button>
+    <button class="stop" data-act="record/stop">Остановить</button>
+    <button class="icon" data-act="open_journal" title="Встречи и настройки" aria-label="Встречи и настройки"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
+    <button class="icon close" data-act="toolbar/close" title="Скрыть. Вернуть: значок в трее" aria-label="Скрыть"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="dot" aria-hidden="true">{% include "_mark.html" %}</div>
+</div>
+<script>
+  // зовёт программа, когда меняет видимую область окна
+  function setView(v) { document.body.dataset.view = v; }
+  function setGlass(on) { document.body.toggleAttribute('data-glass', on); }
+  const $ = (id) => document.getElementById(id);
+  const KIND = { meeting: 'Встреча', mic: 'Микрофон', auto: 'Автозапись' };
+
+  function clock(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+    const mm = String(m).padStart(2, '0'), ss = String(s).padStart(2, '0');
+    return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  async function post(path, body) {
+    await fetch('/api/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    refresh();
+  }
+
+  document.querySelectorAll('[data-act]').forEach(b =>
+    b.addEventListener('click', () => post(b.dataset.act)));
+  document.querySelectorAll('[data-kind]').forEach(b =>
+    b.addEventListener('click', () => post('record/start', { kind: b.dataset.kind })));
+  $('label').addEventListener('click', () => {
+    if (document.body.dataset.s === 'fault') post('open_journal');
+  });
+
+  let mode = 'idle';
+  function render(s) {
+    const r = s.recorder || {};
+    const intake = s.intake || [];
+    const failed = intake.filter(i => i.state === 'failed').length;
+    const waiting = intake.filter(i => i.state === 'waiting');
+    const working = intake.filter(i => i.state === 'ready' || i.state === 'processing').length;
+
+    let label = 'Готов', sub = '';
+    mode = 'idle';
+    if (r.device_error) {
+      mode = 'fault'; label = 'Нет звука'; sub = r.device_error;
+    } else if (r.state === 'recording') {
+      mode = 'recording';
+      label = r.source_app || KIND[r.kind] || 'Запись';
+      sub = clock(r.elapsed || 0);
+    } else if (failed) {
+      mode = 'fault'; label = 'Сбой обработки'; sub = 'Открыть журнал';
+    } else if (working) {
+      mode = 'work'; label = 'Расшифровываю';
+      sub = working > 1 ? `в очереди ${working}` : 'почти готово';
+    } else if (waiting.length) {
+      mode = 'work'; label = 'Отложено';
+      sub = waiting[0].error || 'повторю позже';
+    } else if (r.state === 'paused') {
+      label = 'Пауза';
+    } else if (s.meeting && s.meeting.app) {
+      sub = 'идёт ' + s.meeting.app;
+    }
+    document.body.dataset.s = mode;
+    $('label').textContent = label;
+    $('sub').textContent = sub;
+    $('sub').hidden = !sub;
+
+    $('m-mic').querySelector('i').style.height = Math.round((r.level_mic || 0) * 100) + '%';
+    $('m-sys').querySelector('i').style.height = Math.round((r.level_sys || 0) * 100) + '%';
+    $('m-sys').hidden = r.kind === 'mic';
+
+    const prompt = s.meeting && s.meeting.prompt, done = !prompt && r.state !== 'recording' && s.done;
+    $('prompt').classList.toggle('on', !!(prompt || done));
+    document.body.toggleAttribute('data-ask', !!(prompt || done));
+    const bold = (t) => Object.assign(document.createElement('b'), { textContent: t });
+    if (prompt) $('q').replaceChildren('Идёт ', bold(prompt), '. Записать?');
+    if (done) $('q').replaceChildren('Итог готов: ', bold(done.title));
+    $('q').title = done ? done.title : '';
+    $('yes').textContent = done ? 'Открыть' : 'Записать'; $('yes').dataset.act = done ? 'done/open' : 'prompt/accept';
+    $('no').textContent = done ? 'Позже' : 'Не сейчас'; $('no').dataset.act = done ? 'done/later' : 'prompt/dismiss';
+  }
+
+  async function refresh() {
+    try { render(await (await fetch('/api/state?full=false')).json()); } catch (e) {}
+  }
+  // во время записи чаще — чтобы столбики уровней жили
+  (function loop() {
+    refresh().finally(() => setTimeout(loop, mode === 'recording' ? 250 : 1000));
+  })();
+</script>
+</body>
+</html>
