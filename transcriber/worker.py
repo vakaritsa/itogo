@@ -28,6 +28,11 @@ log = logging.getLogger("worker")
 # Меньше этого на дорожке — считаем, что там никто не говорил. Отправлять такое
 # в Whisper нельзя: на тишине он выдумывает текст и засоряет транскрипт.
 MIN_VOICED_SEC = 1.0
+# Звук компьютера в паузах — цифровой ноль, поэтому порог ниже, чем у
+# микрофона: тихий собеседник не должен попасть в «тишину».
+SYS_NOISE_FLOOR = 40.0
+# Вырезать паузы есть смысл, когда звук станет заметно короче.
+PACK_GAIN = 0.95
 
 
 def _put_away(session: Session, cfg, tries: int = 5) -> bool:
@@ -191,6 +196,19 @@ def _transcribe_speech(wav: Path, frames: list[float], session: Session, tmp: Pa
     return speechpack.unpack(segs, pieces), engine
 
 
+def _pack_talk(wav: Path, frames: list[float], tmp: Path):
+    """Звук собеседников без долгих пауз. (файл, карта кусков или None)."""
+    packed = tmp / "sys-speech.wav"
+    pieces = speechpack.pack(wav, packed, frames, join=speechpack.TALK_JOIN_SEC,
+                             pad=speechpack.TALK_PAD_SEC,
+                             gap_sec=speechpack.TALK_GAP_SEC)
+    if not pieces or _wav_seconds(packed) > PACK_GAIN * _wav_seconds(wav):
+        return wav, None
+    log.info("паузы вырезаны: %.1f → %.1f мин",
+             _wav_seconds(wav) / 60, _wav_seconds(packed) / 60)
+    return packed, pieces
+
+
 def _default_stt(path: Path, cfg, **kw):
     from .stt.router import transcribe_segments
 
@@ -327,24 +345,39 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
                         mic_segments, eng = _transcribe_track(
                             own_wav, "mic", session, tmp, cfg, stt_fn, to_opus_fn)
                     engines.append(eng)
-            if (others_wav.exists()
-                    and voiced_fn(others_wav) >= MIN_VOICED_SEC):
-                sys_ogg = Path(to_opus_fn(others_wav, tmp / "sys.ogg"))
+            talk_frames = None
+            if others_wav.exists() and scan_mic_frames:
+                floor = getattr(cfg.always_on, "noise_floor", NOISE_FLOOR)
+                talk_frames = voiced_frames(
+                    others_wav, noise_floor=floor if meta.get("kind") == "mic"
+                    else min(floor, SYS_NOISE_FLOOR))
+            talk_voiced = (len(talk_frames) * 0.03 if talk_frames is not None
+                           else voiced_fn(others_wav) if others_wav.exists() else 0.0)
+            if talk_voiced >= MIN_VOICED_SEC:
+                # долгие паузы не отправляем: меньше минут — меньше лимитов
+                talk_wav, pieces = (_pack_talk(others_wav, talk_frames, tmp)
+                                    if talk_frames is not None else (others_wav, None))
+                sys_ogg = Path(to_opus_fn(talk_wav, tmp / "sys.ogg"))
                 # собеседники: сначала облако со спикерами, иначе текст + pyannote
                 diarized = diarized_fn(sys_ogg, cfg)
                 if diarized is not None:
                     sys_segments, sys_turns, eng = diarized
-                    if eng == "deepgram" and refine_fn is not None:
-                        sys_turns = refine_fn(others_wav, sys_turns, sys_segments, tmp)
-                    engines.append(eng)
                 else:
                     # Deepgram только что отказал — второй раз не спрашиваем
                     rest = copy.copy(cfg)
                     rest.diarization_engine = "pyannote"
-                    sys_segments, eng = _transcribe_track(others_wav, "sys", session, tmp,
-                                                          rest, stt_fn, to_opus_fn)
-                    sys_turns = diarize_fn(others_wav, cfg)
-                    engines.append(eng + ("+pyannote" if sys_turns else ""))
+                    sys_segments, eng = _transcribe_track(
+                        talk_wav, "sys-speech" if pieces else "sys", session, tmp,
+                        rest, stt_fn, to_opus_fn)
+                    sys_turns = diarize_fn(talk_wav, cfg)
+                    eng += "+pyannote" if sys_turns else ""
+                if pieces:
+                    gap = speechpack.TALK_GAP_SEC
+                    sys_segments = speechpack.unpack(sys_segments, pieces, gap_sec=gap)
+                    sys_turns = speechpack.unpack_turns(sys_turns, pieces)
+                if eng == "deepgram" and refine_fn is not None:
+                    sys_turns = refine_fn(others_wav, sys_turns, sys_segments, tmp)
+                engines.append(eng)
             engine = "+".join(dict.fromkeys(engines)) or "none"
 
         mic_segments = clean_segments(mic_segments)

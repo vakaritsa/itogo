@@ -186,3 +186,13 @@ def test_api_actions(tmp_path, monkeypatch):
     assert c.get("/api/settings").json()["toolbar_mode"] == "auto"
     assert c.post("/api/settings", json={"toolbar_mode": "nope"}).status_code == 400
     assert c.post("/api/toolbar/close").status_code == 200
+
+
+def test_rename_reaches_summary_but_not_similar_numbers():
+    from transcriber.journal import rename_speaker
+    md = ('---\nparticipants: ["[[Спикер 1]]", "[[Спикер 10]]"]\n---\n\n## Задачи\n'
+          '- [ ] **Спикер 1** — позвонить Спикер 10\n\n## Разговор\n\n'
+          '**Спикер 1** (0:00)\n\nСпикер 1 сказал\n\n**Спикер 10** (0:05)\n\nда\n')
+    out = rename_speaker(md, "Спикер 1", "Ольга")
+    assert "- [ ] **Ольга** — позвонить Спикер 10" in out
+    assert "**Ольга** (0:00)\n\nСпикер 1 сказал" in out and "**Спикер 10** (0:05)" in out

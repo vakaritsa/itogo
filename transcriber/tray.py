@@ -20,6 +20,16 @@ from .tray_icons import icon_for
 PORT = 8077
 URL = f"http://127.0.0.1:{PORT}"
 TOOLBAR_W, BAR_H, PROMPT_H = 430, 52, 52
+
+
+def _asks(snap: dict) -> bool:
+    """Есть ли над панелькой вопрос: тишина, созвон или готовый итог."""
+    rec = snap["recorder"]
+    if rec.get("ask_stop") and rec.get("state") == "recording":
+        return True
+    held = rec.get("state") == "recording" or (
+        rec.get("state") == "paused" and rec.get("session"))
+    return bool(snap["meeting"]["prompt"] or (snap["done"] and not held))
 MARGIN = 12
 
 _TITLES = {
@@ -56,7 +66,8 @@ def _recorder_thread(state: AppState, stop: threading.Event) -> None:
                    silence_timeout_sec=cfg.silence_timeout_sec,
                    min_segment_sec=cfg.min_segment_sec, noise_floor=cfg.noise_floor,
                    auto=cfg.auto_record,
-                   manual_silence_stop_sec=cfg.manual_silence_stop_min * 60)
+                   manual_silence_stop_sec=cfg.manual_silence_stop_min * 60,
+                   silence_ask_sec=cfg.silence_ask_min * 60)
     state.recorder = rec
 
     def open_source():
@@ -103,6 +114,7 @@ def _worker_thread(state: AppState, stop: threading.Event) -> None:
                 state.set_processing(None)
                 if out is not None:
                     state.finish(out)
+            state.retry_ai(time.monotonic())
         except Exception:
             logging.exception("обработка записи")
             state.set_processing(None)
@@ -207,8 +219,7 @@ def _updater(state: AppState, icon: pystray.Icon, ui: dict,
                 last_icon = s
             bar = ui.get("toolbar")
             if bar is not None:
-                ask = snap["meeting"]["prompt"] or (
-                    snap["done"] and snap["recorder"]["state"] != "recording")
+                ask = _asks(snap)
                 h = BAR_H + (PROMPT_H if ask else 0)
                 if h != last_h:
                     # растём вверх: нижний правый угол остаётся на месте
@@ -351,6 +362,10 @@ def main() -> None:
 
     recording = lambda item: state._recording()          # noqa: E731
     idle = lambda item: not state._recording()          # noqa: E731
+    paused = lambda: state._recorder_status().get("state") == "paused"  # noqa: E731
+
+    def pause_or_resume(icon, item):
+        state.resume() if paused() else state.pause()
     icon = pystray.Icon("transcribator", icon_for("idle"), brand.NAME,
                         menu=pystray.Menu(
                             pystray.MenuItem("Записать встречу",
@@ -359,6 +374,9 @@ def main() -> None:
                             pystray.MenuItem("Записать микрофон",
                                              lambda i, it: state.start_recording("mic"),
                                              visible=idle),
+                            pystray.MenuItem(lambda item: "Продолжить запись" if paused()
+                                             else "Пауза", pause_or_resume,
+                                             visible=recording),
                             pystray.MenuItem("Остановить запись",
                                              lambda i, it: state.stop_recording(),
                                              visible=recording),

@@ -248,6 +248,10 @@ def enhance_file(path: Path, chat, glossary: list[str] | None = None,
     # название, которое уже есть, не трогаем: его мог поправить человек
     old = parse_frontmatter(path.read_text(encoding="utf-8")).get("title", "")
     title = old or (summary or {}).get("title", "")
+    # недоделанное из-за лимита программа повторит сама (ai_todo)
+    fm = [x for x in fm if not x.startswith("ai_todo:")]
+    if failed:
+        fm.append(f"ai_todo: {failed}")
     path.write_text(render(fm, cleaned, summary, model, title), encoding="utf-8")
     if title and not old:
         path = rename_file(path)

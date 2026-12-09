@@ -97,6 +97,21 @@ def build_app(state) -> FastAPI:
         state.stop_recording()
         return {"ok": True}
 
+    @app.post("/api/record/pause")
+    def api_record_pause():
+        state.pause()
+        return {"ok": True}
+
+    @app.post("/api/record/resume")
+    def api_record_resume():
+        state.resume()
+        return {"ok": True}
+
+    @app.post("/api/record/keep")
+    def api_record_keep():
+        state.keep_recording()
+        return {"ok": True}
+
     @app.post("/api/prompt/accept")
     def api_prompt_accept():
         return {"ok": state.accept_prompt()}
@@ -220,6 +235,35 @@ def build_app(state) -> FastAPI:
     @app.post("/api/focus")
     def api_focus():
         return {"rel": state.take_focus()}
+
+    @app.get("/api/series/suggest")
+    def api_series_suggest(rel: str):
+        from . import series
+
+        entries = list_entries(state.cfg.always_on.root)
+        entry = next((e for e in entries if e["rel"] == rel), None)
+        return {"series": entry and series.suggest(entry, entries)}
+
+    @app.post("/api/series")
+    def api_series(body: dict = Body(default={})):
+        """name — назвать серию и её встречи, ignore — «не повторяется»."""
+        from . import series
+
+        if body.get("ignore"):
+            series.ignore(str(body["ignore"]))
+            return {"ok": True}
+        root = state.cfg.always_on.root
+        entries = list_entries(root)
+        entry = next((e for e in entries if e["rel"] == body.get("rel")), None)
+        if entry is None:
+            raise HTTPException(404, "Встреча не найдена")
+        moved = series.name(entry, entries, str(body.get("name", "")), root)
+        if not moved:
+            raise HTTPException(400, "Название не может быть пустым")
+        # открытая встреча тоже переименована: ищем её по дате в имени файла
+        stem = Path(entry["rel"]).name[:16]
+        mine = next((m for m in moved if Path(m).name.startswith(stem)), entry["rel"])
+        return {"count": len(moved), "rel": mine}
 
     @app.post("/api/transcript/title")
     def api_transcript_title(body: dict = Body(default={})):

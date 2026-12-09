@@ -66,8 +66,12 @@
   .meter.sys i { background:#38C1FF; }
   .stop { display:none; background:#C9190F; border-color:transparent; color:#fff; font-weight:600; }
   .stop:hover { background:#A5120A; }
-  body[data-s="recording"] .rec { display:none; }
-  body[data-s="recording"] .stop { display:inline-block; }
+  body:is([data-s="recording"],[data-s="paused"]) .rec { display:none; }
+  body:is([data-s="recording"],[data-s="paused"]) .stop { display:inline-block; }
+  .pause, .resume { display:none; }
+  body[data-s="recording"] .pause, body[data-s="paused"] .resume { display:inline-block; }
+  body[data-s="paused"] .mark rect:nth-child(2) { fill:var(--dim); translate:0 -12px; }
+  body[data-s="paused"] #sub { font-size:14px; }
   .icon { width:34px; padding:0; display:grid; place-items:center; }
   .icon svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
   .close { border-color:transparent; background:transparent; color:var(--dim); width:28px; }
@@ -92,6 +96,8 @@
     </div>
     <button class="rec" data-kind="meeting" title="Ваш микрофон и звук компьютера">Встреча</button>
     <button class="rec" data-kind="mic" title="Разговор рядом или телефон на громкой связи">Микрофон</button>
+    <button class="pause" data-act="record/pause" title="Не писать, пока не продолжите">Пауза</button>
+    <button class="resume yes" data-act="record/resume">Продолжить</button>
     <button class="stop" data-act="record/stop">Остановить</button>
     <button class="icon" data-act="open_journal" title="Встречи и настройки" aria-label="Встречи и настройки"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
     <button class="icon close" data-act="toolbar/close" title="Скрыть. Вернуть: значок в трее" aria-label="Скрыть"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
@@ -144,6 +150,10 @@
       mode = 'recording';
       label = r.source_app || KIND[r.kind] || 'Запись';
       sub = clock(r.elapsed || 0);
+    } else if (r.state === 'paused' && r.session) {
+      mode = 'paused';
+      label = 'Пауза · ' + (r.source_app || KIND[r.kind] || 'запись');
+      sub = clock(r.elapsed || 0);
     } else if (failed) {
       mode = 'fault'; label = 'Сбой обработки'; sub = 'Открыть журнал';
     } else if (working) {
@@ -166,15 +176,20 @@
     $('m-sys').querySelector('i').style.height = Math.round((r.level_sys || 0) * 100) + '%';
     $('m-sys').hidden = r.kind === 'mic';
 
-    const prompt = s.meeting && s.meeting.prompt, done = !prompt && r.state !== 'recording' && s.done;
-    $('prompt').classList.toggle('on', !!(prompt || done));
-    document.body.toggleAttribute('data-ask', !!(prompt || done));
+    const quiet = r.ask_stop && r.state === 'recording';
+    const prompt = !quiet && s.meeting && s.meeting.prompt;
+    const done = !quiet && !prompt && r.state !== 'recording' && !(r.state === 'paused' && r.session) && s.done;
+    $('prompt').classList.toggle('on', !!(quiet || prompt || done));
+    document.body.toggleAttribute('data-ask', !!(quiet || prompt || done));
     const bold = (t) => Object.assign(document.createElement('b'), { textContent: t });
-    if (prompt) $('q').replaceChildren('Идёт ', bold(prompt), '. Записать?');
-    if (done) $('q').replaceChildren('Итог готов: ', bold(done.title));
+    const ask = quiet ? ['record/stop', 'Остановить', 'record/keep', 'Продолжить']
+      : done ? ['done/open', 'Открыть', 'done/later', 'Позже']
+      : ['prompt/accept', 'Записать', 'prompt/dismiss', 'Не сейчас'];
+    if (quiet) $('q').replaceChildren('Тихо уже ', bold(Math.round(r.quiet / 60) + ' мин'), '. Остановить запись?');
+    else if (prompt) $('q').replaceChildren('Идёт ', bold(prompt), '. Записать?');
+    else if (done) $('q').replaceChildren('Итог готов: ', bold(done.title));
     $('q').title = done ? done.title : '';
-    $('yes').textContent = done ? 'Открыть' : 'Записать'; $('yes').dataset.act = done ? 'done/open' : 'prompt/accept';
-    $('no').textContent = done ? 'Позже' : 'Не сейчас'; $('no').dataset.act = done ? 'done/later' : 'prompt/dismiss';
+    [$('yes').dataset.act, $('yes').textContent, $('no').dataset.act, $('no').textContent] = ask;
   }
 
   async function refresh() {

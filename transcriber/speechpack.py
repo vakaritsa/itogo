@@ -25,6 +25,13 @@ WORD_MAX_SEC = 1.0     # выдуманное слово бывает растя
 HOLE_MIN_SEC = 2.0     # столько речи без единого слова — модель её проглотила
 HOLE_JOIN_SEC = 2.0
 
+# Собеседники: режем только долгие паузы — демонстрация экрана, ожидание,
+# «секунду, найду файл». Обычные паузы между репликами нужны облаку, чтобы
+# различать спикеров, поэтому остаются как есть.
+TALK_JOIN_SEC = 3.0
+TALK_PAD_SEC = 0.5
+TALK_GAP_SEC = 1.0
+
 
 @dataclass
 class Piece:
@@ -34,37 +41,71 @@ class Piece:
 
 
 def speech_regions(frames: list[float], total: float,
-                   frame_sec: float = 0.03) -> list[tuple[float, float]]:
+                   frame_sec: float = 0.03, join: float = JOIN_SEC,
+                   pad: float = PAD_SEC) -> list[tuple[float, float]]:
     """Начала речевых кадров → интервалы речи с запасом по краям."""
     groups: list[list[float]] = []            # [начало, конец, секунд речи]
     for t in frames:
-        if groups and t - groups[-1][1] <= JOIN_SEC:
+        if groups and t - groups[-1][1] <= join:
             groups[-1][1] = t + frame_sec
             groups[-1][2] += frame_sec
         else:
             groups.append([t, t + frame_sec, frame_sec])
-    return [(max(0.0, a - PAD_SEC), min(total, b + PAD_SEC))
-            for a, b, voiced in groups if voiced >= MIN_VOICED_SEC - 1e-6]
+    regions: list[tuple[float, float]] = []
+    for a, b, voiced in groups:
+        if voiced < MIN_VOICED_SEC - 1e-6:
+            continue
+        a, b = max(0.0, a - pad), min(total, b + pad)
+        if regions and a <= regions[-1][1]:     # запасы соседей сошлись
+            regions[-1] = (regions[-1][0], b)
+        else:
+            regions.append((a, b))
+    return regions
 
 
-def pack(src: Path, dst: Path, frames: list[float]) -> list[Piece]:
+def pack(src: Path, dst: Path, frames: list[float], join: float = JOIN_SEC,
+         pad: float = PAD_SEC, gap_sec: float = GAP_SEC) -> list[Piece]:
     """Пишет в dst только речь из src. Возвращает карту кусков."""
     pieces: list[Piece] = []
     with wave.open(str(src), "rb") as f, wave.open(str(dst), "wb") as out:
         rate = f.getframerate()
         out.setparams(f.getparams())
-        gap = b"\0" * (int(GAP_SEC * rate) * f.getsampwidth() * f.getnchannels())
+        gap = b"\0" * (int(gap_sec * rate) * f.getsampwidth() * f.getnchannels())
         pos = 0
-        for a, b in speech_regions(frames, f.getnframes() / rate):
+        for a, b in speech_regions(frames, f.getnframes() / rate, join=join, pad=pad):
             first, last = round(a * rate), round(b * rate)
             f.setpos(first)
             out.writeframes(f.readframes(last - first) + gap)
             pieces.append(Piece(first / rate, pos / rate, (last - first) / rate))
-            pos += last - first + int(GAP_SEC * rate)
+            pos += last - first + int(gap_sec * rate)
     return pieces
 
 
-def unpack(segments: list[Segment], pieces: list[Piece]) -> list[Segment]:
+def to_source(t: float, pieces: list[Piece]) -> float:
+    """Момент склейки → момент исходной записи (пауза — к концу куска)."""
+    i = max(0, bisect_right([p.dst for p in pieces], t) - 1)
+    p = pieces[i]
+    return p.src + min(max(t - p.dst, 0.0), p.length)
+
+
+def unpack_turns(turns: list, pieces: list[Piece]) -> list:
+    """Реплики спикеров со шкалы склейки — на шкалу исходной записи.
+
+    Реплика через вырезанную паузу делится: между кусками в настоящем
+    разговоре была тишина, и она не принадлежит никому.
+    """
+    out = []
+    for t in turns:
+        for p in pieces:
+            a = max(t.start, p.dst)
+            b = min(t.end, p.dst + p.length)
+            if b > a:
+                out.append(replace(t, start=p.src + a - p.dst, end=p.src + b - p.dst))
+    return out
+
+
+def unpack(segments: list[Segment], pieces: list[Piece],
+           gap_sec: float = GAP_SEC) -> list[Segment]:
     """Возвращает таймкоды склейки на место в исходной записи.
 
     Сегмент, захвативший несколько кусков, делится: между ними в настоящем
@@ -80,7 +121,7 @@ def unpack(segments: list[Segment], pieces: list[Piece]) -> list[Segment]:
     def back(t: float, p: Piece) -> float:
         return p.src + min(max(t - p.dst, 0.0), p.length)
 
-    total = pieces[-1].dst + pieces[-1].length + GAP_SEC
+    total = pieces[-1].dst + pieces[-1].length + gap_sec
     out: list[Segment] = []
     for seg in segments:
         if not seg.words and seg.start == seg.end == 0:

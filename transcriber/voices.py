@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -34,6 +35,9 @@ KEEP_PRINTS = 8                  # на человека: разные встр�
 # Между встречами связь и микрофон меняются, поэтому порог с запасом вниз.
 SAME = 0.70
 MARGIN = 0.08                    # второй кандидат должен отставать
+# Подписать самому: за неделю созвонов знакомые голоса давали 0.79–0.96, чужие —
+# не выше 0.56 и почти всегда ниже 0.5.
+SURE, SURE_MARGIN = 0.75, 0.2
 
 _lock = threading.Lock()
 
@@ -53,7 +57,14 @@ def _read(path: Path) -> dict:
 def _write(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    for i in range(10):
+        try:
+            tmp.replace(path)                # Windows не заменит файл, пока его читают
+            return
+        except PermissionError:
+            if i == 9:
+                raise
+            time.sleep(0.1)
 
 
 def session_dir(archive: Path, md: str) -> Path | None:
@@ -140,14 +151,18 @@ def known(store: Path = None) -> list[str]:
     return sorted(_read(store or STORE))
 
 
-def guess(vector: list[float], store: Path = None, exclude=()) -> str | None:
-    """Имя знакомого голоса или None, если уверенности нет."""
+def guess(vector: list[float], store: Path = None, exclude=(), sure: bool = False) -> str | None:
+    """Имя знакомого голоса или None, если уверенности нет.
+
+    sure — строгий порог: с ним имя ставится само, без вопроса.
+    """
     scores = sorted(((max(similarity(vector, v) for v in prints), name)
                      for name, prints in _read(store or STORE).items()
                      if prints and name not in exclude), reverse=True)
-    if not scores or scores[0][0] < SAME:
+    need, gap = (SURE, SURE_MARGIN) if sure else (SAME, MARGIN)
+    if not scores or scores[0][0] < need:
         return None
-    if len(scores) > 1 and scores[0][0] - scores[1][0] < MARGIN:
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < gap:
         return None
     return scores[0][1]
 

@@ -11,6 +11,7 @@ FIELDS = {
     "privacy_mode": ("always_on", bool, None),
     "toolbar_mode": ("always_on", str, ("auto", "always")),
     "manual_silence_stop_min": ("always_on", int, range(1, 241)),
+    "silence_ask_min": ("always_on", int, range(0, 241)),
     "diarization_engine": ("root", str, ("deepgram", "pyannote")),
     "ai_enabled": ("root", bool, None),
     "ai_summary": ("root", bool, None),
@@ -80,6 +81,8 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
             rec.auto = changes["auto_record"]
         if "manual_silence_stop_min" in changes:
             rec.manual_silence_stop_sec = changes["manual_silence_stop_min"] * 60
+        if "silence_ask_min" in changes:
+            rec.silence_ask_sec = changes["silence_ask_min"] * 60
     if "detect_meetings" in changes:
         state.detect_enabled = changes["detect_meetings"]
         if not changes["detect_meetings"]:

@@ -12,3 +12,5 @@ logs/
 *.exe
 voices.json
 dist/
+series.json
+*.tmp

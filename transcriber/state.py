@@ -10,6 +10,7 @@ from .journal import list_entries
 
 
 COLLAPSE_SEC = 12        # столько без мыши — и панелька съезжает в точку
+RETRY_AI_SEC = 1800       # лимит бесплатного Groq восстанавливается постепенно
 DONE_SEC = 600           # столько висит «Итог готов», если его не тронули
 HOVER_SEC = 0.2          # мышь задержалась на точке, а не пролетела мимо
 
@@ -27,6 +28,8 @@ class AppState:
         self._enhancing: set[str] = set()      # rel транскриптов в ИИ-обработке
         self._ai_errors: dict[str, str] = {}
         self._renamed: dict[str, str] = {}     # файл получил название: было → стало
+        self._auto_named: dict[str, dict] = {}  # rel → {«Спикер 1»: «Михаил»}
+        self._ai_next: dict[str, float] = {}    # rel → когда повторить ИИ
         self._done: dict | None = None         # готовая встреча: rel, title, at
         self._focus: str | None = None         # что открыть в журнале
         self._meeting = {"app": None, "prompt": None}
@@ -52,6 +55,11 @@ class AppState:
     def resume(self) -> None:
         if self.recorder is not None:
             self.recorder.resume()
+
+    def keep_recording(self) -> None:
+        """«Продолжить» в ответ на вопрос о долгой тишине."""
+        if self.recorder is not None and hasattr(self.recorder, "keep_recording"):
+            self.recorder.keep_recording()
 
     def end_current(self) -> None:
         if self.recorder is not None:
@@ -111,8 +119,8 @@ class AppState:
                 new_rel = rel
             if res.get("failed_chunks"):
                 with self._lock:
-                    self._ai_errors[new_rel] = (f"часть текста не обработана "
-                                            f"({res['failed_chunks']}) — лимит модели")
+                    self._ai_errors[new_rel] = ("ИИ разобрал не всё: кончился лимит "
+                                                "бесплатного Groq. Доделаю сам через полчаса.")
             return True
         except Exception as e:
             logging.exception("ИИ-обработка %s", rel)
@@ -125,29 +133,85 @@ class AppState:
 
     # --- встреча готова ---
     def finish(self, path: Path, analyze_fn=None) -> None:
-        """Транскрипт записан: ИИ-обработка, голоса, сообщение на панельке."""
-        import logging
+        """Транскрипт записан: голоса, ИИ-обработка, серия, сообщение на панельке."""
         import time
 
-        from . import voices
+        from . import series
         from .journal import parse_frontmatter
 
         root = Path(self.cfg.always_on.root).resolve()
-        rel = Path(path).resolve().relative_to(root).as_posix()
-        self.enhance(path)                       # тихо пропустит, если ИИ выключен
+        path = Path(path)
+        first = path.resolve().relative_to(root).as_posix()
+        named = self.name_voices(path, analyze_fn)   # имена до ИИ: итоги пишутся по ним
+        self.enhance(path)                           # тихо пропустит, если ИИ выключен
         with self._lock:
-            rel = self._renamed.get(rel, rel)
+            rel = self._renamed.get(first, first)
+        try:
+            new = series.after_meeting(root / rel, root)
+            new_rel = new.resolve().relative_to(root).as_posix()
+            if new_rel != rel:
+                with self._lock:
+                    self._renamed[first] = self._renamed[rel] = new_rel
+                rel = new_rel
+        except OSError:
+            pass
         md = (root / rel).read_text(encoding="utf-8")
         title = parse_frontmatter(md).get("title", "")
+        if named:
+            with self._lock:
+                self._auto_named[rel] = named
         if title:                                # обрывки без темы не беспокоят
             with self._lock:
                 self._done = {"rel": rel, "title": title, "at": time.monotonic()}
+
+    def name_voices(self, path: Path, analyze_fn=None) -> dict[str, str]:
+        """Посчитать голоса и подписать тех, кого программа уверенно узнала."""
+        import logging
+
+        from . import voices
+        from .journal import rename_everywhere, speakers
         from .settings import local_models
 
-        if getattr(self.cfg, "voice_names", True) and (analyze_fn or local_models()):
-            session = voices.session_dir(self.cfg.always_on.archive_dir, md)
-            if session and not (analyze_fn or voices.analyze)(session, root / rel):
-                logging.info("голоса не посчитаны: нет локальных моделей или сбой")
+        if not getattr(self.cfg, "voice_names", True) or not (analyze_fn or local_models()):
+            return {}
+        md = Path(path).read_text(encoding="utf-8")
+        session = voices.session_dir(self.cfg.always_on.archive_dir, md)
+        if session is None:
+            return {}
+        if not (analyze_fn or voices.analyze)(session, Path(path)):
+            logging.info("голоса не посчитаны: нет локальных моделей или сбой")
+            return {}
+        here, prints = speakers(md), voices.prints(session)
+        named: dict[str, str] = {}
+        for who in filter(voices.is_unnamed, here):
+            if who not in prints:
+                continue
+            name = voices.guess(prints[who], exclude=set(here) | set(named.values()), sure=True)
+            if name:
+                named[who] = name
+        for old, new in named.items():
+            voices.remember(session, md, old, new)
+            rename_everywhere(path, old, new)
+        if named:
+            logging.info("узнал по голосу: %s", ", ".join(named.values()))
+        return named
+
+    def retry_ai(self, now: float, enhance_fn=None) -> int:
+        """Доделать ИИ-обработку, которую прервал лимит. Не чаще раза в RETRY_AI_SEC."""
+        from .ai.enhance import ai_allowed
+        from .journal import list_entries
+
+        if enhance_fn is None and not ai_allowed(self.cfg):
+            return 0
+        root = Path(self.cfg.always_on.root)
+        done = 0
+        for e in list_entries(root):
+            if not e.get("ai_todo") or now < self._ai_next.get(e["rel"], 0):
+                continue
+            self._ai_next[e["rel"]] = now + RETRY_AI_SEC
+            if self.enhance(root / e["rel"], enhance_fn=enhance_fn):
+                done += 1
+        return done
 
     def done(self) -> dict | None:
         import time
@@ -208,7 +272,9 @@ class AppState:
     def _toolbar_reason(self) -> str | None:
         """Событие, ради которого панелька показывается сама."""
         rec = self._recorder_status()
-        if rec.get("state") == "recording":
+        if rec.get("ask_stop"):
+            return f"quiet:{rec.get('session')}"
+        if rec.get("session") and rec.get("state") in ("recording", "paused"):
             return f"rec:{rec.get('session')}"
         with self._lock:
             prompt = self._meeting.get("prompt")
@@ -273,7 +339,10 @@ class AppState:
 
     # --- созвоны ---
     def _recording(self) -> bool:
-        return self._recorder_status().get("state") == "recording"
+        """Идёт запись, в том числе стоящая на паузе."""
+        rec = self._recorder_status()
+        return rec.get("state") == "recording" or (
+            rec.get("state") == "paused" and bool(rec.get("session")))
 
     def meeting_tick(self, now: float) -> None:
         """Опрос детектора: обновить предложение, закончить запись после созвона."""
@@ -353,7 +422,8 @@ class AppState:
     def _ai_status(self) -> dict:
         with self._lock:
             return {"working": sorted(self._enhancing), "errors": dict(self._ai_errors),
-                    "renamed": dict(self._renamed)}
+                    "renamed": dict(self._renamed),
+                    "auto_named": dict(self._auto_named)}
 
     def snapshot(self, full: bool = True) -> dict:
         """full=False — без списка подшитых: панелька опрашивает каждую секунду."""

@@ -59,6 +59,17 @@ def set_title(md: str, title: str) -> str:
     return "\n".join(["---", line, *head]) + md[end:]
 
 
+def rename_everywhere(path: Path, old: str, new: str) -> None:
+    """Подписать участника в транскрипте и в его исходнике."""
+    for p in (Path(path), Path(path).parent / "_raw" / Path(path).name):
+        if p.exists():
+            try:
+                p.write_text(rename_speaker(p.read_text(encoding="utf-8"), old, new),
+                             encoding="utf-8")
+            except RenameError:
+                pass
+
+
 def check_task(md: str, index: int, done: bool) -> str:
     """Отметить задачу номер index выполненной — тот же флажок видит Obsidian."""
     marks = list(re.finditer(r"^- \[[ x]\] ", md, re.M))
@@ -137,6 +148,8 @@ def list_entries(output_dir: Path) -> list[dict]:
             "name": md.stem,
             "rel": f"{md.parent.name}/{md.name}",
             "title": fm.get("title", ""),
+            "topic": fm.get("topic", "").strip('"'),
+            "ai_todo": bool(fm.get("ai_todo")),
             "preview": _preview(text),
             "turns": _turns(text),
             "date": fm.get("date", ""),
@@ -194,6 +207,11 @@ def rename_speaker(text: str, old: str, new: str) -> str:
     if old not in speakers(text):
         raise RenameError(f"В транскрипте нет «{old}»")
     text = re.sub(rf"^\*\*{re.escape(old)}\*\* \(", f"**{new}** (", text, flags=re.M)
+    # и в итогах: «**Спикер 4** — связаться с брокером»; «Спикер 1» не задевает «Спикер 10»
+    head, sep, talk = text.partition("\n## Разговор")
+    if sep:                                  # без итогов трогать нечего
+        head = re.sub(rf"(?<![\w-]){re.escape(old)}(?![\w-])", lambda m: new, head)
+        text = head + sep + talk
     text = text.replace(f"[[{old}]]", f"[[{new}]]")
 
     # два спикера могли слиться в одного — убираем повтор в участниках

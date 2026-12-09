@@ -30,6 +30,8 @@ class AlwaysOn:
     auto_record: bool = False
     # Ручная запись закрывается сама, если столько минут нигде нет речи.
     manual_silence_stop_min: int = 10
+    # Столько минут тишины — и панелька спросит, не пора ли остановить.
+    silence_ask_min: int = 3
     # Замечать созвон (Teams, Zoom, Телемост…) и предлагать запись.
     detect_meetings: bool = True
     # Панелька записи: "auto" — только во время записи и созвона,

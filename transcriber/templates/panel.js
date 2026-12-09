@@ -9,7 +9,7 @@ const clock = (sec) => {
   return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 };
 const toSec = (ts) => ts.split(':').reduce((a, x) => a * 60 + +x, 0);
-const durText = (d) => (d || '').replace(/(\d+)h 0?(\d+)m/, '$1 ч $2 мин').replace(/(\d+)m$/, '$1 мин').replace(/(\d+)s$/, '$1 с');
+const durText = (d) => (d || '').replace(/(\d+)h 00m/, '$1 ч').replace(/(\d+)h 0?(\d+)m/, '$1 ч $2 мин').replace(/(\d+)m$/, '$1 мин').replace(/(\d+)s$/, '$1 с');
 const durSec = (d) => [...(d || '').matchAll(/(\d+)([hms])/g)].reduce((a, m) => a + m[1] * { h: 3600, m: 60, s: 1 }[m[2]], 0);
 const MONTHS = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split(' ');
 function dayText(date) {
@@ -49,7 +49,7 @@ async function intro() {
   const box = document.querySelector('.intro'), q = (s) => box.querySelector(s), pen = q('.pen'), brand = document.querySelector('.brand b');
   // все движения ставятся сразу на одну шкалу времени: таймеры в неактивном окне
   // Windows тормозит, и заставка растянулась бы на полминуты
-  let at = 200;
+  let at = 120;
   const go = (el, frames, duration, o = {}) =>
     el.animate(frames, { duration, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'forwards', ...o }).finished;
   // перо ведёт линию: чем длиннее росчерк, тем дольше, с разгоном и торможением
@@ -71,15 +71,15 @@ async function intro() {
   setTimeout(() => box.remove(), 12000);            // что бы ни случилось, журнал откроется
   try {
     for (const word of ['.i', '.need', '.to', '.go']) {
-      q(word).querySelectorAll('path:not(.strike)').forEach(p => { draw(p, 1.05); at += 22; });
-      at += 40;
+      q(word).querySelectorAll('path:not(.strike)').forEach(p => { draw(p, 2.1); at += 12; });
+      at += 25;
     }
-    at += 240; draw(q('.strike'), 1.2, 'cubic-bezier(.5,0,.2,1)'); at += 280;
+    at += 140; draw(q('.strike'), 2, 'cubic-bezier(.5,0,.2,1)'); at += 160;
     // зачёркнутое уходит, остальное сдвигается: I to go
-    go(q('.need'), { opacity: [1, 0], transform: ['none', 'translateY(16px)'], filter: ['blur(0)', 'blur(5px)'] }, 400, { delay: at });
-    at += 100; shift([-221, -221, 113], 600); at += 600 + 240;
+    go(q('.need'), { opacity: [1, 0], transform: ['none', 'translateY(16px)'], filter: ['blur(0)', 'blur(5px)'] }, 300, { delay: at });
+    at += 60; shift([-221, -221, 113], 400); at += 400 + 120;
     // слова сливаются в одно: Itogo
-    await shift([-276, -319, 162], 520);
+    await shift([-276, -319, 162], 360);
     if (skip || !box.isConnected) return;
     // подпись уменьшается и становится именем рядом со знаком
     box.style.pointerEvents = 'none'; removeEventListener('keydown', leave);
@@ -88,11 +88,11 @@ async function intro() {
       const letters = ['.i', '.to', '.go'].map(s => q(s).getBoundingClientRect()), a = pen.getBoundingClientRect();
       const left = Math.min(...letters.map(r => r.left)), right = Math.max(...letters.map(r => r.right)), top = letters[0].top, k = b.width / (right - left);
       pen.style.transformOrigin = `${left - a.left}px ${top - a.top}px`;
-      go(pen, { transform: ['none', `translate(${b.left - left}px,${b.top - top}px) scale(${k})`] }, 700, { delay: 380 });
-      go(pen, { opacity: [1, 0] }, 220, { delay: 810, easing: 'linear' });
-      brand.animate({ opacity: [0, 0, 1] }, { duration: 1080 });
+      go(pen, { transform: ['none', `translate(${b.left - left}px,${b.top - top}px) scale(${k})`] }, 500, { delay: 200 });
+      go(pen, { opacity: [1, 0] }, 220, { delay: 520, easing: 'linear' });
+      brand.animate({ opacity: [0, 0, 1] }, { duration: 720 });
     }
-    await go(box, { backgroundColor: [getComputedStyle(box).backgroundColor, 'transparent'] }, 700, { delay: 380 });
+    await go(box, { backgroundColor: [getComputedStyle(box).backgroundColor, 'transparent'] }, 500, { delay: 200 });
     box.remove();
   } catch (e) { box.remove(); }
 }
@@ -101,13 +101,16 @@ if ('intro' in document.body.dataset) intro();
 /* ---------- запись и состояние ---------- */
 let mode = 'idle';
 function renderStatus(s) {
-  const r = s.recorder || {}, intake = s.intake || [], on = r.state === 'recording';
+  const r = s.recorder || {}, intake = s.intake || [];
+  const held = r.state === 'paused' && !!r.session, on = r.state === 'recording' || held;
   const busy = intake.some(i => i.state === 'ready' || i.state === 'processing') || (s.ai && s.ai.working.length);
   mode = on ? 'recording' : busy ? 'work' : 'idle';
   document.body.dataset.s = mode;
   $('rec').hidden = on; $('live').hidden = !on;
   if (on) {
-    $('live-what').textContent = 'Идёт запись: ' + (r.source_app || (r.kind === 'mic' ? 'микрофон' : 'встреча'));
+    $('live-what').textContent = (held ? 'Пауза: ' : 'Идёт запись: ') + (r.source_app || (r.kind === 'mic' ? 'микрофон' : 'встреча'));
+    $('pause').textContent = held ? 'Продолжить' : 'Пауза';
+    $('pause').dataset.act = held ? 'record/resume' : 'record/pause';
     $('live-clock').textContent = clock(r.elapsed || 0);
     $('lv-mic').style.scale = `${r.level_mic || 0} 1`;
     $('lv-sys').style.scale = `${r.level_sys || 0} 1`;
@@ -123,6 +126,7 @@ document.querySelectorAll('[data-kind]').forEach(b => b.onclick = async () => {
     tick();
   } catch (e) { fail(e); }
 });
+$('pause').onclick = () => api($('pause').dataset.act || 'record/pause').then(tick, fail);
 $('stop').onclick = () => api('record/stop').then(() => { toast('Запись остановлена, расшифровываю'); tick(); }, fail);
 $('folder').onclick = () => api('open_folder').catch(fail);
 $('import').onclick = () => $('import-file').click();
@@ -167,13 +171,13 @@ const nameOf = (e) => e.title || (e.preview ? `«${e.preview}»` : 'Без ре�
 function renderEntries() {
   const q = $('search').value.trim().toLowerCase();
   const shown = entries.filter(e => !q ||
-    [e.title, e.preview, e.source_app, e.date, ...(e.participants || [])].join(' ').toLowerCase().includes(q));
+    [e.title, e.topic, e.preview, e.source_app, e.date, ...(e.participants || [])].join(' ').toLowerCase().includes(q));
   let day = '';
   $('entries').innerHTML = shown.map(e => {
     const d = dayText(e.date), head = d !== day ? `<div class="day">${d}</div>` : '';
     day = d;
     return `${head}<button class="entry ${e.title ? '' : 'plain'}" data-rel="${esc(e.rel)}" aria-current="${e.rel === selected}">
-      <b>${esc(nameOf(e))}</b><small>${esc([e.source_app, e.date.slice(11), durText(e.duration)].filter(Boolean).join(', '))}</small></button>`;
+      <b>${esc(nameOf(e))}</b>${e.topic ? `<small>${esc(e.topic)}</small>` : ''}<small>${esc([e.source_app, e.date.slice(11), durText(e.duration)].filter(Boolean).join(', '))}</small></button>`;
   }).join('') || `<div class="none">${entries.length ? 'Ничего не нашлось' : 'Здесь появятся ваши встречи'}</div>`;
   $('entries').querySelectorAll('.entry').forEach(b => b.onclick = () => openEntry(b.dataset.rel));
 }
@@ -255,14 +259,16 @@ async function openEntry(rel, opts = {}) {
   const working = aiState.working.includes(rel), err = aiState.errors[rel];
   const sum = showRaw ? [] : digest.filter(d => d.items.length);
   const note = working ? '<div class="say">ИИ приводит текст в порядок и пишет итоги. Обычно до пары минут.</div>'
-    : err ? `<div class="say bad">ИИ: ${esc(err)}</div>`
+    : err ? `<div class="say bad">${esc(err)}</div>`
+    : fm.ai_todo ? '<div class="say bad">ИИ разобрал не всё: кончился дневной лимит бесплатного Groq. Доделаю сам, как только лимит восстановится.</div>'
     : showRaw ? '<div class="say">Исходный текст, как его услышал распознаватель.</div>' : '';
+  const known = Object.values((aiState.auto_named || {})[rel] || {}).join(', ');
   const item = (i) => i.task === undefined ? `<li>${inline(i.text)}</li>`
     : `<li><label><input type="checkbox" data-task="${i.task}" ${i.done ? 'checked' : ''}><span>${inline(i.text)}</span></label></li>`;
 
   $('sheet').innerHTML = `<div class="wrap"><button class="btn back" id="back">К списку</button>
     <div class="head"><div><h1><button id="title" title="Переименовать">${esc(nameOf(entry.rel ? entry : fm))}</button></h1>
-      <div class="meta">${esc([fm.source_app, `${dayText(fm.date)} ${(fm.date || '').slice(11)}`, durText(fm.duration)].filter(Boolean).join(', '))}</div></div>
+      ${fm.topic ? `<div class="meta">${esc(fm.topic)}</div>` : ''}<div class="meta">${esc([fm.source_app, `${dayText(fm.date)} ${(fm.date || '').slice(11)}`, durText(fm.duration)].filter(Boolean).join(', '))}</div></div>
       <div class="acts"><button class="btn main" id="a-share">${icon('share')}Поделиться</button>
         <button class="btn square" id="a-more" aria-label="Ещё" aria-expanded="false">${icon('more')}</button>
         <div class="menu" id="menu" hidden>
@@ -270,7 +276,7 @@ async function openEntry(rel, opts = {}) {
           ${entry.raw ? `<button id="a-raw">${showRaw ? 'Показать обработанный текст' : 'Показать исходный текст'}</button>` : ''}
           <button id="a-open">Открыть файл</button><button id="a-reveal">Показать в папке</button>
           <button class="del" id="a-del">Удалить</button></div></div></div>
-    ${note}<div id="ppl"></div>${turns.length ? logHtml(turns, people, total) : ''}
+    ${note}${known ? `<div class="say">Узнал по голосу: ${esc(known)}. Если ошибся, нажмите на имя в ленте.</div>` : ''}<div id="series"></div><div id="ppl"></div>${turns.length ? logHtml(turns, people, total) : ''}
     <div class="cols ${sum.length ? 'two' : ''}">
       ${sum.length ? `<section class="sum">${sum.map(d => `<h2>${esc(d.title)}</h2><ul>${d.items.map(item).join('')}</ul>`).join('')}</section>` : ''}
       <section class="talk"><h2>Разговор</h2>${turns.map(t => `<div class="turn">
@@ -280,6 +286,7 @@ async function openEntry(rel, opts = {}) {
   if (turns.length) wireLog(turns, total, fresh);
   $('sheet').scrollTop = top;
   if (!showRaw && !working && people.some(p => /^Спикер \d+$/.test(p))) whoSpoke(rel, people, mine);
+  if (!showRaw) seriesAsk(rel, mine);
 
   $('back').onclick = () => document.body.classList.remove('reading');
   $('a-share').onclick = () => openShare(rel, sum.map(d => d.title));
@@ -316,6 +323,31 @@ async function openEntry(rel, opts = {}) {
   document.querySelectorAll('[data-task]').forEach(c => c.onchange = () =>
     api('transcript/task', { rel, index: +c.dataset.task, done: c.checked }).catch(e => { c.checked = !c.checked; fail(e); }));
 }
+/* ---------- регулярный созвон ---------- */
+async function seriesAsk(rel, mine) {
+  const r = await api('series/suggest?rel=' + encodeURIComponent(rel), null, 'GET').catch(() => null);
+  const s = r && r.series;
+  if (mine !== ask || !s || !$('series')) return;
+  const who = s.people.length > 1 ? s.people.slice(0, -1).join(', ') + ' и ' + s.people.slice(-1) : s.people[0];
+  $('series').innerHTML = `<section class="ppl"><div class="top"><h2>Это регулярный созвон?</h2></div>
+    <p>Вы созваниваетесь ${esc(s.days)} около ${esc(s.time)}: ${esc(who)}. Уже ${s.count} раз${s.count % 10 >= 2 && s.count % 10 <= 4 && (s.count < 10 || s.count > 20) ? 'а' : ''}.
+      Как назвать эти встречи? Название получат и прошлые, и следующие.</p>
+    <form><input class="field" value="Планёрка" aria-label="Название регулярного созвона"><button class="btn main">Назвать</button>
+      <button class="btn" type="button" id="series-no">Не повторяется</button></form></section>`;
+  if ($('log')) $('sheet').style.setProperty('--stick', $('log').offsetHeight + 'px');
+  $('series').querySelector('form').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = e.target.querySelector('input').value.trim();
+    if (!name) return;
+    try {
+      const res = await api('series', { rel, name });
+      toast(`«${name}»: ${res.count} встреч${res.count === 1 ? 'а' : res.count < 5 ? 'и' : ''}`);
+      selected = res.rel; await loadEntries(true); openEntry(res.rel);
+    } catch (err) { fail(err); }
+  };
+  $('series-no').onclick = () => api('series', { ignore: s.key }).then(() => { $('series').innerHTML = ''; }, fail);
+}
+
 /* ---------- кто говорил ---------- */
 const later = new Set();
 let player = null;
@@ -435,6 +467,7 @@ const OPTS = [
   ['Запись'],
   ['detect_meetings', 'switch', 'Предлагать запись, когда идёт созвон', 'Zoom, Teams, Телемост, Битрикс24, Telegram и другие.'],
   ['toolbar_mode', 'select', 'Панелька в углу экрана', 'Через 12 секунд сворачивается в точку, от мыши раскрывается.', [['auto', 'Во время созвона и записи'], ['always', 'Всегда']]],
+  ['silence_ask_min', 'number', 'Спросить «остановить?», минут тишины', '0 — не спрашивать.'],
   ['manual_silence_stop_min', 'number', 'Остановить забытую запись, минут тишины', 'Запись сохранится и уйдёт в расшифровку.'],
   ['auto_record', 'switch', 'Записывать любую речь', 'Не советуем: включается почти от любого звука.'],
   ['Расшифровка'],
@@ -477,7 +510,7 @@ async function openSettings() {
   selected = null; renderEntries();
   $('gear').setAttribute('aria-pressed', true); document.body.classList.add('reading'); $('sheet').onscroll = null;
   const control = (k, type, ch) => type === 'switch' ? `<input type="checkbox" role="switch" data-k="${k}" ${s[k] ? 'checked' : ''}>`
-    : type === 'number' ? `<input class="field" type="number" min="1" max="240" data-k="${k}" value="${s[k]}">`
+    : type === 'number' ? `<input class="field" type="number" min="${k === 'silence_ask_min' ? 0 : 1}" max="240" data-k="${k}" value="${s[k]}">`
     : `<select data-k="${k}">${ch.map(([v, l]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   $('sheet').innerHTML = `<div class="wrap set"><button class="btn back" id="back">К списку</button><h1>Настройки</h1>
     <h2>Ключи</h2>${keyHtml(s.keys, KEYS.filter(k => s.local || k[0] !== 'hf_token'))}
@@ -525,7 +558,8 @@ async function tick() {
     renderStatus(s); renderQueue(s.intake || []);
     aiState = s.ai || { working: [], errors: {} };
     if (s.focus) { const f = await api('focus'); if (f.rel) { await loadEntries(true); openEntry(f.rel); return; } }
-    if (!selected || editing || ($('ppl') && $('ppl').contains(document.activeElement))) return;
+    const typing = ['ppl', 'series'].some(id => $(id) && $(id).contains(document.activeElement));
+    if (!selected || editing || typing) return;
     const moved = (aiState.renamed || {})[selected];
     if (moved) selected = moved;
     if (moved || before.working.includes(selected) !== aiState.working.includes(selected) || before.errors[selected] !== aiState.errors[selected]) {

@@ -38,13 +38,15 @@ class Recorder:
                  silence_timeout_sec: float = 30.0,
                  min_segment_sec: float = 20.0,
                  source_app_fn=None, noise_floor: float = NOISE_FLOOR,
-                 auto: bool = True, manual_silence_stop_sec: float = 600.0):
+                 auto: bool = True, manual_silence_stop_sec: float = 600.0,
+                 silence_ask_sec: float = 180.0):
         self.source = source
         self.pending_dir = Path(pending_dir)
         self.vad = vad or make_vad()
         self.noise_floor = noise_floor
         self.auto = auto                     # открывать запись по речи
         self.manual_silence_stop_sec = manual_silence_stop_sec
+        self.silence_ask_sec = silence_ask_sec   # спросить «остановить?»
         self.cutter = SegmentCutter(
             vad=self.vad, rate=16000, frame_ms=FRAME_MS,
             silence_timeout_sec=silence_timeout_sec,
@@ -58,6 +60,7 @@ class Recorder:
         self._elapsed = 0.0
         self._manual_kind: str | None = None
         self._manual_silence = 0.0
+        self._quiet_since_ask = 0.0      # тишина после ответа «продолжить»
         self._lock = threading.RLock()
         self.device_error: str | None = None   # звук пропал, идёт переподключение
         # уровни для индикатора: пик с плавным спадом, в единицах RMS
@@ -68,17 +71,31 @@ class Recorder:
 
     # --- управление ---
     def pause(self) -> None:
-        """Приостановить запись. Уже записанное сохраняется, а не выбрасывается."""
+        """Приостановить запись.
+
+        Ручная запись остаётся открытой: после «Продолжить» разговор пишется
+        в тот же файл, а время паузы в него не попадает. Автозапись по речи
+        закрывается и сохраняется — уже записанное не выбрасывается.
+        """
         with self._lock:
             self._paused = True
-            self._finish_open_segment()
+            if self._manual_kind is None:
+                self._finish_open_segment()
             self.state = "paused"
 
     def resume(self) -> None:
         with self._lock:
             self._paused = False
-            if self._session is None:
-                self.state = "idle"
+            self._manual_silence = self._quiet_since_ask = 0.0
+            self.state = "recording" if self._session is not None else "idle"
+
+    def keep_recording(self) -> None:
+        """Ответ «Продолжить» на вопрос о тишине: спросить снова не скоро."""
+        with self._lock:
+            self._quiet_since_ask = 0.0
+            self._manual_silence = min(self._manual_silence,
+                                       max(0.0, self.manual_silence_stop_sec
+                                           - self.silence_ask_sec))
 
     def name_source(self, app: str) -> None:
         """Подписать идущую запись встречи программой, если подписи ещё нет."""
@@ -103,7 +120,7 @@ class Recorder:
             self._paused = False
             self._open(source_app=source_app, kind=kind)
             self._manual_kind = kind
-            self._manual_silence = 0.0
+            self._manual_silence = self._quiet_since_ask = 0.0
             return True
 
     def stop_manual(self) -> None:
@@ -136,6 +153,9 @@ class Recorder:
                 "source_app": source_app,
                 "elapsed": round(self._elapsed, 1),
                 "paused": self._paused,
+                "quiet": round(self._manual_silence) if self._manual_kind else 0,
+                "ask_stop": bool(self._manual_kind and not self._paused
+                                 and self._ask_due()),
                 "kind": self._manual_kind or ("auto" if self._session else None),
                 "manual": self._manual_kind is not None,
                 "auto": self.auto,
@@ -149,6 +169,11 @@ class Recorder:
         with self._lock:
             self._finish_open_segment()
             self.state = "idle"
+
+    def _ask_due(self) -> bool:
+        return (self.silence_ask_sec > 0
+                and self._manual_silence >= self.silence_ask_sec
+                and self._quiet_since_ask >= self.silence_ask_sec)
 
     def _finish_open_segment(self) -> None:
         """Закрыть текущую запись, сохранив её, если она не случайный обрывок."""
@@ -210,9 +235,10 @@ class Recorder:
     def _handle_manual(self, mic_frame: bytes, sys_frame: bytes) -> None:
         self._write(mic_frame, sys_frame)
         if self._speech(mic_frame, sys_frame):
-            self._manual_silence = 0.0
+            self._manual_silence = self._quiet_since_ask = 0.0
         else:
             self._manual_silence += FRAME_MS / 1000.0
+            self._quiet_since_ask += FRAME_MS / 1000.0
             if self._manual_silence >= self.manual_silence_stop_sec:
                 self._finish_open_segment()      # забыли нажать «Стоп»
 
@@ -270,7 +296,8 @@ class Recorder:
         self._elapsed = 0.0
         if self._manual_kind is not None:
             self._manual_kind = None
+            self._paused = False           # пауза была внутри этой записи
             # нарезчик мог успеть открыть свой сегмент — сбрасываем его
             self.cutter.flush()
-        if self.state == "recording":
+        if self.state in ("recording", "paused"):
             self.state = "paused" if self._paused else "idle"

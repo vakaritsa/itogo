@@ -188,6 +188,8 @@ svg.i { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stro
 .ppl .btn.square { width:32px; }
 .ppl .field { height:32px; width:190px; border-radius:16px; }
 .ppl .d { margin-top:6px; }
+.ppl > p { color:var(--dim); max-width:68ch; margin-bottom:8px; }
+.entry small + small { margin-top:0; }
 
 /* заставка от руки: I need to go → I to go → Itogo */
 .intro { position:fixed; inset:0; z-index:50; display:grid; place-items:center; background:var(--field); cursor:pointer; }
