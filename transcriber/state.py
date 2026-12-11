@@ -13,6 +13,7 @@ COLLAPSE_SEC = 12        # столько без мыши — и панельк�
 RETRY_AI_SEC = 1800       # лимит бесплатного Groq восстанавливается постепенно
 DONE_SEC = 600           # столько висит «Итог готов», если его не тронули
 HOVER_SEC = 0.2          # мышь задержалась на точке, а не пролетела мимо
+HEARD_SEC = 30           # созвон живой: в эти секунды говорили обе стороны
 
 
 class AppState:
@@ -78,6 +79,9 @@ class AppState:
     def stop_recording(self) -> None:
         if self.recorder is not None:
             self.recorder.stop_manual()
+        # остановили посреди созвона — сами его больше не записываем
+        if self.watcher is not None and self.watcher.meeting:
+            self.watcher.dismiss()
 
     def open_journal(self) -> None:
         if self.on_open_journal is not None:
@@ -108,7 +112,9 @@ class AppState:
         try:
             fn = enhance_fn or enhance_file
             chat = chat_fn or make_chat(self.cfg)
-            res = fn(path, chat, list(getattr(self.cfg, "keyterms", []) or []),
+            from . import vocab
+
+            res = fn(path, chat, vocab.ai_glossary(self.cfg),
                      with_summary=getattr(self.cfg, "ai_summary", True))
             new = res.get("path")
             if new is not None and Path(new) != path:
@@ -354,12 +360,26 @@ class AppState:
             self.recorder.name_source(meeting)    # созвон начался позже записи
         st = self.watcher.tick(meeting, recording=recording, now=now)
         if st["should_stop"]:
-            self.stop_recording()
+            if self.recorder is not None:
+                self.recorder.stop_manual()
+        elif st["prompt"] and self._call_is_live():
+            with self._lock:
+                self._meeting = {"app": st["meeting"], "prompt": st["prompt"]}
+            if self.accept_prompt():           # созвон идёт — пишем без вопроса
+                return
         with self._lock:
             if st["meeting"] != self._meeting["app"] and (
                     self._toolbar_hidden_for or "").startswith("prompt:"):
                 self._toolbar_hidden_for = None
             self._meeting = {"app": st["meeting"], "prompt": st["prompt"]}
+
+    def _call_is_live(self) -> bool:
+        """Автозапись включена, и недавно звучали и микрофон, и собеседники."""
+        if not getattr(self.cfg.always_on, "auto_record_calls", False):
+            return False
+        heard = self._recorder_status().get("heard") or {}
+        return all(heard.get(k) is not None and heard[k] <= HEARD_SEC
+                   for k in ("mic", "sys"))
 
     def accept_prompt(self) -> bool:
         with self._lock:

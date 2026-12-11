@@ -34,6 +34,8 @@ class AlwaysOn:
     silence_ask_min: int = 3
     # Замечать созвон (Teams, Zoom, Телемост…) и предлагать запись.
     detect_meetings: bool = True
+    # Начинать запись созвона самой, когда звучат и микрофон, и собеседники.
+    auto_record_calls: bool = True
     # Панелька записи: "auto" — только во время записи и созвона,
     # "always" — всегда на экране (крестик прячет до клика по трею).
     toolbar_mode: str = "auto"

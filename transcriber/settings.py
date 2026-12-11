@@ -8,6 +8,7 @@ from .config import save_config
 FIELDS = {
     "auto_record": ("always_on", bool, None),
     "detect_meetings": ("always_on", bool, None),
+    "auto_record_calls": ("always_on", bool, None),
     "privacy_mode": ("always_on", bool, None),
     "toolbar_mode": ("always_on", str, ("auto", "always")),
     "manual_silence_stop_min": ("always_on", int, range(1, 241)),

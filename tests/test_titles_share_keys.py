@@ -135,6 +135,21 @@ def test_share_word_file_is_valid_xml_and_copied(tmp_path, monkeypatch):
         assert "&lt;AT&amp;T&gt;" in z.read("word/document.xml").decode("utf-8")
 
 
+def test_share_txt_file_matches_preview_and_is_copied(tmp_path, monkeypatch):
+    f = put(tmp_path)
+    copied = []
+    monkeypatch.setattr(winshell, "copy_file", copied.append)
+    c, _ = client(tmp_path)
+    body = {"rel": f"2026-07/{f.name}", "parts": ["Разговор"]}
+    preview = c.post("/api/transcript/share", json={**body, "action": "text"}).json()["text"]
+    r = c.post("/api/transcript/share", json={**body, "action": "txt"})
+    assert r.status_code == 200, r.text
+    assert copied[0].suffix == ".txt" and copied[0].parent.name == "export"
+    raw = copied[0].read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")                 # метка UTF-8 для старых программ
+    assert raw.decode("utf-8-sig").replace("\r\n", "\n") == preview
+
+
 def test_rename_meeting_from_journal(tmp_path):
     f = put(tmp_path)
     c, _ = client(tmp_path)

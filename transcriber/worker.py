@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import speechpack
+from . import speechpack, vocab
 from .capture.session import META, Session
 from .capture.vad import NOISE_FLOOR, voiced_frames, voiced_seconds
 from .capture.writer import to_opus
@@ -178,11 +178,11 @@ def _transcribe_speech(wav: Path, frames: list[float], session: Session, tmp: Pa
     segs, engine = _transcribe_track(packed, "mic-speech", session, tmp, cfg,
                                      stt_fn, to_opus_fn)
     if engine == "groq":                # локальная модель на CPU — слишком долго
-        segs = speechpack.drop_prompt_echo(clean_segments(segs),
-                                           getattr(cfg, "stt_prompt", ""))
+        segs = speechpack.drop_prompt_echo(clean_segments(segs), vocab.stt_prompt(cfg))
         # на коротком куске подсказка сама провоцирует выдумки
         plain = copy.copy(cfg)
         plain.stt_prompt = ""
+        plain.use_dictionary = False
         voiced = speechpack.packed_frames(frames, pieces)
         for i, (a, b) in enumerate(speechpack.find_holes(segs, voiced)):
             part = _cut_wav(packed, tmp / f"mic-hole{i}.wav", a, b)
@@ -384,6 +384,10 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
         sys_segments = clean_segments(sys_segments)
         mic_segments = drop_echo(mic_segments, sys_segments)
         lines = merge_tracks(mic_segments, sys_segments, sys_turns)
+        # словарь: «как слышится → как писать», один проход по готовым репликам
+        fix = vocab.Replacer(vocab.current(cfg))
+        for ln in lines:
+            ln.text = fix(ln.text)
         md = render(lines, started=started,
                     duration_sec=float(meta.get("duration_sec", 0.0)),
                     source_app=meta.get("source_app"), engine=engine,
@@ -414,7 +418,7 @@ def _enhance_quietly(path: Path, cfg) -> None:
     if not ai_allowed(cfg):
         return
     try:
-        enhance_file(path, make_chat(cfg), list(cfg.keyterms or []),
+        enhance_file(path, make_chat(cfg), vocab.ai_glossary(cfg),
                      with_summary=cfg.ai_summary)
     except Exception as e:
         print(f"ИИ-обработка не удалась: {type(e).__name__}: {e}")

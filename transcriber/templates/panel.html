@@ -12,6 +12,7 @@
   <symbol id="i-mic" viewBox="0 0 18 18"><rect x="6.5" y="2" width="5" height="8.5" rx="2.5"/><path d="M3.5 8.5a5.5 5.5 0 0 0 11 0M9 14v2.5"/></symbol>
   <symbol id="i-file" viewBox="0 0 18 18"><path d="M4 2.5h6l4 4v9H4zM10 2.5v4h4"/></symbol>
   <symbol id="i-gear" viewBox="0 0 18 18"><path d="M2 5h7M13 5h3M2 13h3M9 13h7"/><circle cx="11" cy="5" r="2"/><circle cx="7" cy="13" r="2"/></symbol>
+  <symbol id="i-book" viewBox="0 0 18 18"><path d="M3 3.5h4.5A1.5 1.5 0 0 1 9 5v10a1.5 1.5 0 0 0-1.5-1.5H3zM15 3.5h-4.5A1.5 1.5 0 0 0 9 5v10a1.5 1.5 0 0 1 1.5-1.5H15z"/></symbol>
   <symbol id="i-folder" viewBox="0 0 18 18"><path d="M2 4.5h5l1.5 2H16v8H2z"/></symbol>
   <symbol id="i-share" viewBox="0 0 18 18"><path d="M3 10v5h12v-5M9 11V2.5M5.5 6 9 2.5 12.5 6"/></symbol>
   <symbol id="i-more" viewBox="0 0 18 18"><path d="M4 9h.01M9 9h.01M14 9h.01" stroke-width="2.6"/></symbol>
@@ -37,7 +38,8 @@
   <div class="scroll"><div id="queue"></div><div id="entries"></div></div>
   <div class="foot">
     <button class="btn" id="gear" aria-pressed="false"><svg class="i"><use href="#i-gear"/></svg>Настройки</button>
-    <button class="btn" id="folder" title="Открыть папку с записями"><svg class="i"><use href="#i-folder"/></svg>Папка</button>
+    <button class="btn" id="dict-btn" aria-pressed="false"><svg class="i"><use href="#i-book"/></svg>Словарь</button>
+    <button class="btn square" id="folder" title="Открыть папку с записями" aria-label="Папка с записями"><svg class="i"><use href="#i-folder"/></svg></button>
   </div>
 </nav>
 <main class="sheet" id="sheet"></main>
@@ -48,12 +50,30 @@
   <textarea id="share-text" readonly aria-label="Текст, который уйдёт"></textarea>
   <div class="go">
     <button class="btn main" id="sh-copy">Скопировать текст</button>
-    <button class="btn" id="sh-file">Скопировать файл Word</button>
+    <button class="btn" id="sh-file">Файл Word</button>
+    <button class="btn" id="sh-txt">Файл .txt</button>
     <button class="btn" id="sh-mail">Письмо</button>
     <button class="btn" id="sh-reveal">Показать файл</button>
   </div>
-  <p class="d">Файл Word вставляется вложением: откройте чат или письмо и нажмите Ctrl+V.</p>
+  <p class="d">Файл копируется в буфер обмена и вставляется вложением: откройте чат или письмо и нажмите Ctrl+V. Разговор уходит в обработанном виде: без «ну» и оговорок, если включена ИИ-обработка.</p>
 </div></dialog>
+<dialog id="term" class="term-dlg" aria-labelledby="term-t"><form class="sh" method="dialog" id="term-form">
+  <header><h1 id="term-t">Новое слово</h1><button class="btn square" type="button" id="term-x" aria-label="Закрыть"><svg class="i"><use href="#i-close"/></svg></button></header>
+  <label class="row"><span>Как писать</span><input class="field" id="term-to" required autocomplete="off" spellcheck="false" placeholder="Например, Айгерим или ВЕКТОР ТЭК">
+    <span class="d">Это написание подсказывается распознаванию и ИИ.</span></label>
+  <label class="row"><span>Как обычно слышится неправильно</span><input class="field" id="term-from" autocomplete="off" spellcheck="false" placeholder="Например, Айгирим, Айгырым">
+    <span class="d">Необязательно. Несколько вариантов — через запятую. Совпадает целое слово или фраза в любом регистре; для другого падежа добавьте отдельный вариант.</span></label>
+  <div class="err" id="term-err" role="alert" hidden></div>
+  <div class="go"><button class="btn del" type="button" id="term-del" hidden>Удалить</button>
+    <button class="btn" type="button" id="term-cancel">Отмена</button><button class="btn main" id="term-ok">Сохранить</button></div>
+</form></dialog>
+<dialog id="vimport" class="term-dlg" aria-labelledby="vimport-t"><form class="sh" method="dialog" id="vimport-form">
+  <header><h1 id="vimport-t">Импорт списком</h1><button class="btn square" type="button" id="vimport-x" aria-label="Закрыть"><svg class="i"><use href="#i-close"/></svg></button></header>
+  <p class="d">По слову на строку. Замена пишется через стрелку: <b>vektortech → ВЕКТОР ТЭК</b>. Подойдут и <b>-&gt;</b>, <b>=&gt;</b>.</p>
+  <textarea id="vimport-text" spellcheck="false" placeholder="ВЕКТОР ТЭК&#10;Айгирим → Айгерим&#10;kubernetis → Kubernetes"></textarea>
+  <div class="err" id="vimport-err" role="alert" hidden></div>
+  <div class="go"><button class="btn" type="button" id="vimport-cancel">Отмена</button><button class="btn main">Добавить</button></div>
+</form></dialog>
 <template id="intro-tpl"><div class="intro" role="img" aria-label="{{ name }}">{% include "_pen.html" %}</div></template>
 <div class="toast" id="toast" role="status"></div>
 <template id="mark-tpl">{% include "_mark.html" %}</template>

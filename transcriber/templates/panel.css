@@ -260,3 +260,41 @@ dialog::backdrop { background:rgb(0 0 0/.34); }
   html, html.glass { background:var(--field); } .side, .sheet, .log, dialog { background:var(--solid); backdrop-filter:none; }
 }
 @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+
+/* ---------- словарь ---------- */
+.dict .lead { color:var(--dim); margin:4px 0 18px; }
+.dict .how { position:relative; display:grid; grid-template-columns:minmax(0,1fr) 260px; gap:24px; align-items:center;
+  padding:18px 20px; border-radius:16px; background:var(--pane); border:1px solid var(--edge); margin-bottom:20px; }
+.dict .how h2 { font:600 16px/1.3 var(--ui); margin:0 0 6px; }
+.dict .how p { color:var(--dim); font-size:14px; }
+.dict .how p + p { margin-top:6px; }
+.dict .how .x { position:absolute; top:10px; right:10px; }
+.dict .demo { display:grid; gap:10px; justify-items:start; }
+.dict .demo .chip:nth-child(1) { rotate:-3deg; margin-left:30px; }
+.dict .demo .chip:nth-child(2) { rotate:2deg; }
+.dict .tools { display:flex; gap:8px; align-items:center; margin-bottom:14px; }
+.dict .tools .search { flex:1; max-width:340px; margin:0; }
+.dict .tools .count { margin-left:auto; font-size:13px; color:var(--dim); font-variant-numeric:tabular-nums; }
+.dict .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:8px; }
+.chip { position:relative; display:flex; align-items:center; gap:8px; min-height:44px; padding:9px 14px; border-radius:12px;
+  background:var(--fill); border:1px solid var(--edge); text-align:left; cursor:pointer; font-size:14px;
+  transition:background-color .15s; }
+.chip:hover { background:var(--fill-2); }
+.chip .from { color:var(--dim); text-decoration:line-through; text-decoration-color:var(--l1); text-decoration-thickness:1.5px; }
+.chip .arrow { color:var(--dim); }
+.chip .to { font-weight:600; }
+.chip .warn { margin-left:auto; color:var(--warn); font-size:12px; }
+.chip.bad { border-color:color-mix(in srgb, var(--warn) 55%, transparent); }
+.dict .empty { color:var(--dim); padding:30px 0; }
+/* окно термина */
+.term-dlg .row { display:grid; gap:6px; margin-bottom:14px; }
+.term-dlg label > span { font-weight:600; font-size:14px; }
+.term-dlg .d { font-size:13px; color:var(--dim); }
+.dict .note { font-size:13px; color:var(--dim); margin-top:14px; }
+.dict .tools .search input { padding-left:38px; }
+.term-dlg input.field { width:100%; }
+.term-dlg .err { color:var(--danger); font-size:14px; }
+.term-dlg .go .del { margin-right:auto; color:var(--danger); }
+.foot .btn.square { flex:none; width:36px; }
+@media (max-width:760px) { .dict .how { grid-template-columns:1fr; } .dict .demo { display:none; }
+  .dict .tools { flex-wrap:wrap; } .dict .tools .count { margin-left:0; flex-basis:100%; } }

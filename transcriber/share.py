@@ -73,6 +73,18 @@ def as_text(md: str, parts) -> str:
     return "\n".join(out) + "\n"
 
 
+def write_txt(md: str, parts, dst: Path) -> Path:
+    """Тот же чистый текст, что в окне «Поделиться», файлом .txt.
+
+    С меткой UTF-8 в начале: так кириллицу правильно открывают и старые
+    программы, а не только современный Блокнот.
+    """
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(as_text(md, parts), encoding="utf-8-sig")
+    return dst
+
+
 def _p(text: str, size: int = 22, bold: bool = False, before: int = 0,
        after: int = 100, color: str = "", indent: bool = False) -> str:
     # символы, запрещённые в XML, сделали бы файл нечитаемым для Word

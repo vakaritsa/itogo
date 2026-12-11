@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -61,6 +62,8 @@ class Recorder:
         self._manual_kind: str | None = None
         self._manual_silence = 0.0
         self._quiet_since_ask = 0.0      # тишина после ответа «продолжить»
+        # когда последний раз звучала речь на дорожке — для автозаписи созвона
+        self._heard = {"mic": None, "sys": None}
         self._lock = threading.RLock()
         self.device_error: str | None = None   # звук пропал, идёт переподключение
         # уровни для индикатора: пик с плавным спадом, в единицах RMS
@@ -162,7 +165,14 @@ class Recorder:
                 "device_error": self.device_error,
                 "level_mic": _norm_level(self._level_mic),
                 "level_sys": _norm_level(self._level_sys),
+                "heard": self.heard_ago(),
             }
+
+    def heard_ago(self, now: float | None = None) -> dict:
+        """Сколько секунд назад звучала речь в микрофоне и в звуке компьютера."""
+        now = time.monotonic() if now is None else now
+        return {k: None if t is None else round(now - t, 1)
+                for k, t in self._heard.items()}
 
     def stop(self) -> None:
         """Остановка программы. Открытая запись дописывается на диск."""
@@ -227,6 +237,12 @@ class Recorder:
         with self._lock:
             self._level_mic = max(frame_rms(mic_frame), self._level_mic * 0.85)
             self._level_sys = max(frame_rms(sys_frame), self._level_sys * 0.85)
+            if self._session is None:          # пока не пишем — просто слушаем
+                now = time.monotonic()
+                if is_speech(self.vad, mic_frame, 16000, self.noise_floor):
+                    self._heard["mic"] = now
+                if is_speech(self.vad, sys_frame, 16000, self.noise_floor):
+                    self._heard["sys"] = now
             if self._manual_kind is not None:
                 self._handle_manual(mic_frame, sys_frame)
             elif self.auto:

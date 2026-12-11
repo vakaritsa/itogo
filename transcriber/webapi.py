@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.templating import Jinja2Templates
 
 from .capture.recorder import KINDS
-from . import brand, keys, settings, share, voices, winshell
+from . import brand, keys, settings, share, vocab, voices, winshell
 from .ai.enhance import raw_path
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
                       rename_speaker, resolve_entry, set_title, speakers)
@@ -288,7 +288,8 @@ def build_app(state) -> FastAPI:
 
     @app.post("/api/transcript/share")
     def api_transcript_share(body: dict = Body(default={})):
-        """text — вернуть текст; file — Word в буфер обмена; mail — открыть письмо."""
+        """text — вернуть текст; file / txt — файл Word или .txt в буфер обмена;
+        reveal — показать файл Word; mail — открыть письмо."""
         path = _entry(body)
         md = path.read_text(encoding="utf-8")
         parts = [p for p in share.PARTS if p in (body.get("parts") or [])]
@@ -300,6 +301,11 @@ def build_app(state) -> FastAPI:
                 title = share.collect(md, parts)["title"]
                 winshell.open_url(f"mailto:?subject={quote(title)}")
                 return {"ok": True}
+            if action == "txt":
+                doc = share.write_txt(md, parts, state.cfg.always_on.root / "export"
+                                      / f"{path.stem}.txt")
+                winshell.copy_file(doc)
+                return {"file": doc.name}
             if action in ("file", "reveal"):
                 doc = share.write_docx(md, parts, state.cfg.always_on.root / "export"
                                        / f"{path.stem}.docx")
@@ -310,6 +316,37 @@ def build_app(state) -> FastAPI:
         except (OSError, subprocess.SubprocessError) as e:
             raise HTTPException(500, f"Не получилось: {e}") from e
         raise HTTPException(400, "неизвестное действие")
+
+    # --- словарь ---
+    @app.get("/api/dictionary")
+    def api_dictionary():
+        return vocab.summary(state.cfg)
+
+    def _save_dictionary(entries):
+        try:
+            vocab.save(entries)
+        except vocab.VocabError as e:
+            raise HTTPException(400, str(e)) from e
+        except OSError as e:
+            raise HTTPException(500, f"Не получилось сохранить словарь: {e}") from e
+        return vocab.summary(state.cfg)
+
+    @app.post("/api/dictionary")
+    def api_dictionary_save(body: dict = Body(default={})):
+        entries = (body or {}).get("entries")
+        if not isinstance(entries, list):
+            raise HTTPException(400, "нужен список entries")
+        return _save_dictionary(entries)
+
+    @app.post("/api/dictionary/import")
+    def api_dictionary_import(body: dict = Body(default={})):
+        new = vocab.parse_import(str((body or {}).get("text", "")))
+        if not new:
+            raise HTTPException(400, "В тексте нет ни одного слова")
+        before = len(vocab.current(state.cfg))
+        out = _save_dictionary(vocab.current(state.cfg) + new)
+        out["added"] = len(out["entries"]) - before
+        return out
 
     @app.post("/api/open_folder")
     def api_open_folder():

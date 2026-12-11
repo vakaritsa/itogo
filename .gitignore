@@ -13,4 +13,6 @@ logs/
 voices.json
 dist/
 series.json
+dictionary.json
+dictionary.tmp
 *.tmp

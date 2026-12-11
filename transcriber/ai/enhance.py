@@ -163,8 +163,10 @@ def _norm_summary(d: dict) -> dict:
             "tasks": tasks}
 
 
-def summarize(turns: list[Turn], chat) -> dict | None:
+def summarize(turns: list[Turn], chat, glossary: list[str] | None = None) -> dict | None:
     text = _as_text(turns)
+    system = SUMMARY_PROMPT + (f"\n\nИмена и термины пиши так: {', '.join(glossary)}."
+                               if glossary else "")
     if len(text) < MIN_SUMMARY_CHARS:
         return None
     parts, cur = [], ""
@@ -174,7 +176,7 @@ def summarize(turns: list[Turn], chat) -> dict | None:
             cur = ""
         cur += line + "\n"
     parts.append(cur)
-    results = [_norm_summary(chat([{"role": "system", "content": SUMMARY_PROMPT},
+    results = [_norm_summary(chat([{"role": "system", "content": system},
                                    {"role": "user", "content": p}])) for p in parts]
     if len(results) == 1:
         return results[0]
@@ -234,7 +236,7 @@ def enhance_file(path: Path, chat, glossary: list[str] | None = None,
     summary = None
     if with_summary:
         try:
-            summary = summarize(cleaned, chat)
+            summary = summarize(cleaned, chat, glossary)
         except (LLMError, ValueError, TypeError, AttributeError):
             failed += 1
         try:

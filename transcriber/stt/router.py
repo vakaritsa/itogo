@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from .. import vocab
 from ..diarize import SpeakerTurn
 from ..transcribe import Segment
 from .groq_client import GroqRateLimited, GroqUnavailable, transcribe_file
@@ -49,7 +50,7 @@ def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
     try:
         segs = groq_fn(path, api_key=cfg.groq_api_key, model=cfg.groq_model,
                        language=cfg.language,
-                       prompt=getattr(cfg, "stt_prompt", ""))
+                       prompt=vocab.stt_prompt(cfg))
         return segs, "groq"
     except GroqRateLimited:
         raise                      # лимит — отложить, а не считать слабой моделью
@@ -79,7 +80,7 @@ def transcribe_diarized(path: Path, cfg, dg_fn=None
     try:
         segs, turns = dg_fn(path, api_key=cfg.deepgram_api_key,
                             model=cfg.deepgram_model, language=cfg.language,
-                            keyterms=list(getattr(cfg, "keyterms", []) or []))
+                            keyterms=vocab.keyterms(cfg))
     except (DeepgramUnavailable, DeepgramError) as e:
         log.warning("Deepgram не сработал, перехожу к следующему: %s", e)
         return None

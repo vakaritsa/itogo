@@ -245,7 +245,7 @@ async function openEntry(rel, opts = {}) {
   if (fresh) showRaw = false;
   if (opts.raw !== undefined) showRaw = opts.raw;
   selected = rel;
-  $('gear').setAttribute('aria-pressed', false);
+  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', false);
   if (!opts.auto) document.body.classList.add('reading');
   renderEntries();
   const mine = ++ask, entry = entries.find(e => e.rel === rel) || {};
@@ -453,6 +453,7 @@ $('share-x').onclick = () => $('share').close();
 $('share').onclick = (e) => { if (e.target === $('share')) $('share').close(); };
 $('sh-copy').onclick = () => copyText().then(() => shared('Текст скопирован'), fail);
 $('sh-file').onclick = () => shareDo('file').then(() => shared('Файл Word скопирован, вставьте его через Ctrl+V'), fail);
+$('sh-txt').onclick = () => shareDo('txt').then(() => shared('Файл .txt скопирован, вставьте его через Ctrl+V'), fail);
 $('sh-reveal').onclick = () => shareDo('reveal').then(() => shared(), fail);
 $('sh-mail').onclick = () => copyText().then(() => shareDo('mail'))
   .then(() => shared('Текст скопирован, вставьте его в письмо через Ctrl+V'), fail);
@@ -466,6 +467,7 @@ const KEYS = [
 const OPTS = [
   ['Запись'],
   ['detect_meetings', 'switch', 'Предлагать запись, когда идёт созвон', 'Zoom, Teams, Телемост, Битрикс24, Telegram и другие.'],
+  ['auto_record_calls', 'switch', 'Записывать созвон сам, без вопроса', 'Когда идёт созвон и звучат и ваш микрофон, и собеседники. «Остановить» посреди созвона — больше его не пишет.'],
   ['toolbar_mode', 'select', 'Панелька в углу экрана', 'Через 12 секунд сворачивается в точку, от мыши раскрывается.', [['auto', 'Во время созвона и записи'], ['always', 'Всегда']]],
   ['silence_ask_min', 'number', 'Спросить «остановить?», минут тишины', '0 — не спрашивать.'],
   ['manual_silence_stop_min', 'number', 'Остановить забытую запись, минут тишины', 'Запись сохранится и уйдёт в расшифровку.'],
@@ -508,7 +510,8 @@ async function openSettings() {
   if (mine !== ask) return;
   const keep = $('gear').getAttribute('aria-pressed') === 'true' ? $('sheet').scrollTop : 0;
   selected = null; renderEntries();
-  $('gear').setAttribute('aria-pressed', true); document.body.classList.add('reading'); $('sheet').onscroll = null;
+  $('gear').setAttribute('aria-pressed', true); $('dict-btn').setAttribute('aria-pressed', false);
+  document.body.classList.add('reading'); $('sheet').onscroll = null;
   const control = (k, type, ch) => type === 'switch' ? `<input type="checkbox" role="switch" data-k="${k}" ${s[k] ? 'checked' : ''}>`
     : type === 'number' ? `<input class="field" type="number" min="${k === 'silence_ask_min' ? 0 : 1}" max="240" data-k="${k}" value="${s[k]}">`
     : `<select data-k="${k}">${ch.map(([v, l]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
@@ -533,8 +536,94 @@ async function openSettings() {
 }
 $('gear').onclick = () => $('gear').getAttribute('aria-pressed') === 'true' ? home() : openSettings();
 
+/* ---------- словарь ---------- */
+let dict = null, dictEdit = null;
+const splitHeard = (v) => v.split(',').map(x => x.trim()).filter(Boolean);
+function chipHtml(e, i) {
+  const chain = dict.chains[e.term];
+  const body = e.heard.length
+    ? `<span class="from">${esc(e.heard.join(', '))}</span><span class="arrow">→</span><span class="to">${esc(e.term)}</span>`
+    : `<span class="to">${esc(e.term)}</span>`;
+  const warn = chain ? `<span class="warn" title="«${esc(e.term)}» само исправляется на «${esc(chain)}». Замены идут одним проходом, поэтому до «${esc(chain)}» дело не дойдёт — но проверьте, так ли задумано.">цепочка</span>` : '';
+  return `<button class="chip${chain ? ' bad' : ''}" data-i="${i}" title="Изменить">${body}${warn}</button>`;
+}
+function renderDict() {
+  const q = ($('dict-q') ? $('dict-q').value : '').trim().toLowerCase();
+  const list = dict.entries.map((e, i) => [e, i])
+    .filter(([e]) => !q || (e.term + ' ' + e.heard.join(' ')).toLowerCase().includes(q));
+  $('dict-grid').innerHTML = list.length ? list.map(([e, i]) => chipHtml(e, i)).join('')
+    : `<p class="empty">${dict.entries.length ? 'Ничего не нашлось.' : 'Пока пусто. Добавьте имена коллег, компании и аббревиатуры, которые распознавание пишет неверно.'}</p>`;
+  $('dict-grid').querySelectorAll('.chip').forEach(b => b.onclick = () => editTerm(+b.dataset.i));
+  const dg = dict.deepgram;
+  $('dict-count').textContent = `Deepgram: ${dg.used} из ${dg.limit}${dg.all > dg.used ? ` (ещё ${dg.all - dg.used} не влезли)` : ''} · подсказка Groq: ${dict.groq}`;
+}
+async function openDictionary() {
+  const mine = ++ask;
+  try { dict = await api('dictionary', null, 'GET'); } catch (e) { fail(e); return; }
+  if (mine !== ask) return;
+  selected = null; renderEntries();
+  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', true);
+  document.body.classList.add('reading'); $('sheet').onscroll = null;
+  const how = localStorage.getItem('dict-how') !== 'hidden';
+  $('sheet').innerHTML = `<div class="wrap set dict"><button class="btn back" id="back">К списку</button><h1>Словарь</h1>
+    <p class="lead">Научите {{ name }} словам, которые важны вам: имена коллег, компании, аббревиатуры.</p>
+    ${how ? `<div class="how"><div><h2>Как это работает</h2>
+      <p><b>Слово</b> — как правильно пишется. Его подсказываем распознаванию и ИИ, и они реже ошибаются.</p>
+      <p><b>Замена</b> — как слово обычно слышится неправильно. Такое написание исправляется в каждой новой встрече. Старые встречи не меняются.</p></div>
+      <div class="demo" aria-hidden="true"><span class="chip"><span class="from">Айгирим</span><span class="arrow">→</span><span class="to">Айгерим</span></span>
+      <span class="chip"><span class="from">а бэ ка</span><span class="arrow">→</span><span class="to">АБК</span></span></div>
+      <button class="btn square x" id="dict-how-x" aria-label="Скрыть подсказку"><svg class="i"><use href="#i-close"/></svg></button></div>` : ''}
+    <div class="tools"><div class="search"><svg class="i"><use href="#i-search"/></svg><input id="dict-q" type="search" placeholder="Поиск" aria-label="Поиск по словарю"></div>
+      <button class="btn" id="dict-import">Импорт списком</button><button class="btn main" id="dict-add">+ Добавить</button>
+      <span class="count" id="dict-count"></span></div>
+    <div class="grid" id="dict-grid"></div>
+    <p class="note">Слова уходят в Deepgram и Groq вместе со звуком: так они работают как подсказка. Сам словарь хранится только на этом компьютере.</p></div>`;
+  $('back').onclick = home;
+  $('dict-q').oninput = renderDict;
+  $('dict-add').onclick = () => editTerm(null);
+  $('dict-import').onclick = () => { $('vimport-err').hidden = true; $('vimport-text').value = ''; $('vimport').showModal(); };
+  if ($('dict-how-x')) $('dict-how-x').onclick = () => { localStorage.setItem('dict-how', 'hidden'); openDictionary(); };
+  renderDict();
+}
+function editTerm(i) {
+  dictEdit = i;
+  const e = i === null ? { term: '', heard: [] } : dict.entries[i];
+  $('term-t').textContent = i === null ? 'Новое слово' : 'Изменить слово';
+  $('term-to').value = e.term; $('term-from').value = e.heard.join(', ');
+  $('term-del').hidden = i === null; $('term-err').hidden = true;
+  $('term').showModal(); $('term-to').focus();
+}
+async function saveDict(entries, msg) {
+  dict = await api('dictionary', { entries });
+  renderDict(); if (msg) toast(msg);
+}
+$('term-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const item = { term: $('term-to').value.trim(), heard: splitHeard($('term-from').value) };
+  if (!item.term) return;
+  const entries = dict.entries.slice();
+  if (dictEdit === null) entries.push(item); else entries[dictEdit] = item;
+  try { await saveDict(entries, 'Сохранено'); $('term').close(); }
+  catch (e) { $('term-err').textContent = e.message; $('term-err').hidden = false; }
+};
+$('term-del').onclick = () => armed($('term-del'), 'Точно удалить?', async () => {
+  try { await saveDict(dict.entries.filter((_, j) => j !== dictEdit), 'Удалено'); $('term').close(); } catch (e) { fail(e); }
+});
+$('term-x').onclick = $('term-cancel').onclick = () => $('term').close();
+$('vimport-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    dict = await api('dictionary/import', { text: $('vimport-text').value });
+    renderDict(); $('vimport').close();
+    toast(dict.added ? `Добавлено: ${dict.added}` : 'Новых слов нет, варианты объединены');
+  } catch (e) { $('vimport-err').textContent = e.message; $('vimport-err').hidden = false; }
+};
+$('vimport-x').onclick = $('vimport-cancel').onclick = () => $('vimport').close();
+$('dict-btn').onclick = () => $('dict-btn').getAttribute('aria-pressed') === 'true' ? home() : openDictionary();
+
 async function home() {
-  $('gear').setAttribute('aria-pressed', false); document.body.classList.remove('reading');
+  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', false);
+  document.body.classList.remove('reading');
   if (entries.length) { openEntry(entries[0].rel, { auto: true }); return; }
   const mine = ++ask, s = await api('settings', null, 'GET').catch(() => null);
   if (mine !== ask) return;
