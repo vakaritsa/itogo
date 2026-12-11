@@ -22,7 +22,7 @@ static class Setup
 {
     const string App = "Itogo", Version = "1.2";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
-    // то, что принадлежит программе; config.json, voices.json и logs — пользователю
+    // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
 
     static string DefaultDir
@@ -168,7 +168,7 @@ static class Setup
         {
             string here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             if (!silent && MessageBox.Show("Удалить Itogo?\n\nВаши встречи останутся в папке с записями. "
-                    + "Ключи, настройки и знакомые голоса будут удалены.", App,
+                    + "Ключи, настройки, словарь и знакомые голоса будут удалены.", App,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return 0;
             // свой же exe из папки не удалить, поэтому дальше работает копия
             string copy = Path.Combine(Path.GetTempPath(), "ItogoUninstall.exe");
@@ -183,7 +183,8 @@ static class Setup
         StopApp(dir);
         foreach (string p in Parts) Remove(Path.Combine(dir, p));
         Remove(Path.Combine(dir, "logs"));
-        foreach (string f in new[] { "config.json", "voices.json", "THIRD_PARTY.txt", "Itogo.exe", "Uninstall.exe" })
+        foreach (string f in new[] { "config.json", "voices.json", "dictionary.json", "series.json",
+                                     "THIRD_PARTY.txt", "Itogo.exe", "Uninstall.exe" })
             File.Delete(Path.Combine(dir, f));
         if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
