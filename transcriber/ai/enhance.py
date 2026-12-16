@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ..atomic import write_text
 from ..cleanup import HALLUCINATIONS, norm_tokens
-from ..journal import clean_title, parse_frontmatter, rename_file, set_title
+from ..journal import (clean_title, parse_frontmatter, rename_file, replace_speaker_names,
+                       set_title, track_entry)
+from ..tasks import merge_tasks, read_tasks, task_line
 from .llm import Chat, LLMError
 
 RAW_DIR = "_raw"
@@ -153,10 +157,13 @@ def _tidy(text: str) -> str:
 
 
 def _norm_summary(d: dict) -> dict:
+    for key in ("summary", "decisions", "tasks"):
+        if d.get(key) is not None and not isinstance(d[key], list):
+            raise ValueError(f"Ожидался список в поле {key}")
     tasks = []
     for t in d.get("tasks") or []:
-        if isinstance(t, dict) and str(t.get("what", "")).strip():
-            tasks.append({k: _tidy(t.get(k, "")) for k in ("who", "what", "due")})
+        if isinstance(t, dict) and isinstance(t.get("what"), str) and t["what"].strip():
+            tasks.append({k: " ".join(_tidy(t.get(k) or "").split()) for k in ("who", "what", "due")})
     return {"title": clean_title(_tidy(d.get("title") or "")),
             "summary": [_tidy(x) for x in d.get("summary") or [] if str(x).strip()],
             "decisions": [_tidy(x) for x in d.get("decisions") or [] if str(x).strip()],
@@ -185,7 +192,7 @@ def summarize(turns: list[Turn], chat, glossary: list[str] | None = None) -> dic
 
 
 def render(fm: list[str], turns: list[Turn], summary: dict | None, model: str,
-           title: str = "") -> str:
+           title: str = "", *, previous_digest: str = "") -> str:
     people: list[str] = []
     for t in turns:
         if t.who not in people:
@@ -201,12 +208,10 @@ def render(fm: list[str], turns: list[Turn], summary: dict | None, model: str,
         if summary["decisions"]:
             out += ["## Решения", *[f"- {x}" for x in summary["decisions"]], ""]
         if summary["tasks"]:
-            out.append("## Задачи")
-            for t in summary["tasks"]:
-                who = f"**{t['who']}** — " if t["who"] else ""
-                due = f" (до: {t['due']})" if t["due"] else ""
-                out.append(f"- [ ] {who}{t['what']}{due}")
-            out.append("")
+            out += ["## Задачи", *map(task_line, summary["tasks"]), ""]
+    elif previous_digest:
+        out += [previous_digest, ""]
+    if summary or previous_digest:
         out += ["## Разговор", ""]
     if not turns:
         out += ["> _Речь не распознана: на записи тишина или неразборчивый шум._", ""]
@@ -220,43 +225,103 @@ def raw_path(path: Path) -> Path:
     return Path(path).parent / RAW_DIR / Path(path).name
 
 
+def _speaker_labels(source: list[Turn], current: list[Turn]) -> dict[str, str]:
+    """Восстанавливает подписи по таймкодам, которые остаются при чистке реплик."""
+    original, edited, by_name = defaultdict(set), defaultdict(set), defaultdict(set)
+    for turn in source:
+        original[turn.ts].add(turn.who)
+    for turn in current:
+        edited[turn.ts].add(turn.who)
+    for turn in source:
+        if len(original[turn.ts]) == len(edited[turn.ts]) == 1:
+            by_name[turn.who].update(edited[turn.ts])
+    return {who: next(iter(names)) for who, names in by_name.items() if len(names) == 1}
+
+
+def _apply_labels(turns: list[Turn], names: dict[str, str]) -> list[Turn]:
+    return [replace(turn, who=names.get(turn.who, turn.who)) for turn in turns]
+
+
+def _update_summary_labels(summary: dict, names: dict[str, str]) -> None:
+    for key in ("summary", "decisions"):
+        summary[key] = [replace_speaker_names(text, names) for text in summary[key]]
+    for task in summary["tasks"]:
+        task["who"] = names.get(task["who"], task["who"])
+        task["what"] = replace_speaker_names(task["what"], names)
+
+
+def _previous_digest(md: str) -> str:
+    body = md[md.find("\n---", 3) + 4:] if md.startswith("---") else md
+    lines = []
+    for line in body.splitlines():
+        if line == "## Разговор" or _TURN.match(line):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip("\n") if any(line.startswith("## ") for line in lines) else ""
+
+
 def enhance_file(path: Path, chat, glossary: list[str] | None = None,
                  with_summary: bool = True) -> dict:
     """Переписывает транскрипт грамотно и с итогами; исходник — в _raw/."""
-    path = Path(path)
-    raw = raw_path(path)
-    if raw.exists():
-        source = raw.read_text(encoding="utf-8")          # повторная обработка — с нуля
-    else:
-        source = path.read_text(encoding="utf-8")
-        raw.parent.mkdir(exist_ok=True)
-        raw.write_text(source, encoding="utf-8")
-    fm, turns = parse(source)
-    cleaned, failed = clean_turns(turns, chat, glossary or [])
-    summary = None
-    if with_summary:
-        try:
-            summary = summarize(cleaned, chat, glossary)
-        except (LLMError, ValueError, TypeError, AttributeError):
-            failed += 1
-        try:
-            names = guess_names(cleaned, chat)
-        except (LLMError, ValueError, TypeError, AttributeError):
-            names = {}                      # подсказка, без неё всё работает
-        fm = [x for x in fm if not x.startswith("names:")]
-        if names:
-            fm.append("names: " + json.dumps(names, ensure_ascii=False))
-    model = "+".join(getattr(chat, "used", [])) or "llm"
-    # название, которое уже есть, не трогаем: его мог поправить человек
-    old = parse_frontmatter(path.read_text(encoding="utf-8")).get("title", "")
-    title = old or (summary or {}).get("title", "")
-    # недоделанное из-за лимита программа повторит сама (ai_todo)
-    fm = [x for x in fm if not x.startswith("ai_todo:")]
-    if failed:
-        fm.append(f"ai_todo: {failed}")
-    path.write_text(render(fm, cleaned, summary, model, title), encoding="utf-8")
-    if title and not old:
-        path = rename_file(path)
+    with track_entry(path) as entry:
+        with entry.locked() as path:
+            current = path.read_text(encoding="utf-8")
+            raw = raw_path(path)
+            if raw.exists():
+                source = raw.read_text(encoding="utf-8")
+            else:
+                source = current
+                raw.parent.mkdir(exist_ok=True)
+                write_text(raw, source)
+
+        _, turns = parse(source)
+        _, previous_turns = parse(current)
+        initial_labels = _speaker_labels(turns, previous_turns)
+        labeled = _apply_labels(turns, initial_labels)
+        cleaned, failed = clean_turns(labeled, chat, glossary or [])
+        summary, names = None, None
+        if with_summary:
+            try:
+                summary = summarize(cleaned, chat, glossary)
+            except (LLMError, ValueError, TypeError, AttributeError):
+                failed += 1
+            try:
+                names = guess_names(cleaned, chat)
+            except (LLMError, ValueError, TypeError, AttributeError):
+                pass
+        model = "+".join(getattr(chat, "used", [])) or "llm"
+
+        with entry.locked() as path:
+            latest = path.read_text(encoding="utf-8")
+            fm, latest_turns = parse(latest)
+            latest_raw = raw_path(path).read_text(encoding="utf-8")
+            if latest != current or latest_raw != source:
+                _, raw_turns = parse(latest_raw)
+                labels = {**initial_labels, **_speaker_labels(turns, raw_turns),
+                          **_speaker_labels(turns, latest_turns)}
+                changes = {turn.who: labels.get(old.who, old.who) for old, turn in zip(turns, labeled)
+                           if turn.who != labels.get(old.who, old.who)}
+                cleaned = _apply_labels(cleaned, changes)
+                if summary:
+                    _update_summary_labels(summary, changes)
+                if names is not None:
+                    names = {who: name for who, name in names.items() if who not in changes}
+
+            if names is not None:
+                fm = [x for x in fm if not x.startswith("names:")]
+                if names:
+                    fm.append("names: " + json.dumps(names, ensure_ascii=False))
+            old_title = parse_frontmatter(latest).get("title", "")
+            title = "" if old_title else (summary or {}).get("title", "")
+            fm = [x for x in fm if not x.startswith("ai_todo:")]
+            if failed:
+                fm.append(f"ai_todo: {failed}")
+            if summary:
+                summary["tasks"] = merge_tasks(read_tasks(latest), summary["tasks"], incomplete=bool(failed))
+            digest = _previous_digest(latest) if summary is None else ""
+            write_text(path, render(fm, cleaned, summary, model, title, previous_digest=digest))
+            if title:
+                path = rename_file(path)
     return {"path": path, "failed_chunks": failed, "turns": len(cleaned), "summary": summary is not None}
 
 
@@ -267,16 +332,20 @@ TITLE_PROMPT = """Придумай название деловому разго�
 
 def name_file(path: Path, chat) -> Path:
     """Название для транскрипта, обработанного до появления названий."""
-    md = Path(path).read_text(encoding="utf-8")
-    if parse_frontmatter(md).get("title"):
-        return Path(path)
-    body = md.split("\n---", 1)[-1].split("## Разговор")[0][:6000]
-    title = clean_title(_tidy(chat([{"role": "system", "content": TITLE_PROMPT},
-                                    {"role": "user", "content": body}]).get("title") or ""))
-    if not title:
-        return Path(path)
-    Path(path).write_text(set_title(md, title), encoding="utf-8")
-    return rename_file(path)
+    with track_entry(path) as entry:
+        with entry.locked() as path:
+            md = path.read_text(encoding="utf-8")
+            if parse_frontmatter(md).get("title"):
+                return path
+        body = md.split("\n---", 1)[-1].split("## Разговор")[0][:6000]
+        title = clean_title(_tidy(chat([{"role": "system", "content": TITLE_PROMPT},
+                                        {"role": "user", "content": body}]).get("title") or ""))
+        with entry.locked() as path:
+            latest = path.read_text(encoding="utf-8")
+            if not title or parse_frontmatter(latest).get("title"):
+                return path
+            write_text(path, set_title(latest, title))
+            return rename_file(path)
 
 
 NAMES_PROMPT = """В расшифровке разговора часть людей подписана «Спикер N». Определи их имена, только если
@@ -301,10 +370,16 @@ def guess_names(turns: list[Turn], chat) -> dict[str, str]:
 
 
 def make_chat(cfg) -> Chat:
+    from ..privacy import require_cloud
+
     return Chat(cfg.groq_api_key, list(getattr(cfg, "ai_models", None)
-                                       or ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]))
+                                       or ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]),
+                cloud_proxy=getattr(cfg, "cloud_proxy", ""),
+                before_send=lambda: require_cloud(cfg))
 
 
 def ai_allowed(cfg) -> bool:
+    from ..privacy import enabled
+
     return (bool(getattr(cfg, "ai_enabled", False)) and bool(cfg.groq_api_key)
-            and not cfg.always_on.privacy_mode)
+            and not enabled(cfg))

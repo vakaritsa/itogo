@@ -1,8 +1,6 @@
 """Чат-модели Groq (бесплатный тариф) с переходом на запасную модель.
 
-Лимиты бесплатного тарифа считаются по каждой модели отдельно (~8 000 токенов
-в минуту, ~1 000 запросов в день), поэтому при исчерпании дневного лимита одной
-модели работа продолжается на следующей из списка.
+При исчерпании квоты работа продолжается на следующей модели из списка.
 """
 from __future__ import annotations
 
@@ -11,6 +9,10 @@ import re
 import time
 import urllib.error
 import urllib.request
+from functools import partial
+
+from ..cloud import open_cloud
+from ..quota import observe
 
 URL = "https://api.groq.com/openai/v1/chat/completions"
 USER_AGENT = "AgentTranscribator/0.3"
@@ -43,7 +45,8 @@ def _wait_hint(headers, detail: str) -> float:
 
 
 def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
-              sleep=time.sleep, opener=urllib.request.urlopen) -> dict:
+              sleep=time.sleep, opener=None, *,
+              before_send=None, cloud_proxy: str = "") -> dict:
     """Один запрос с ответом-JSON. Ждёт минутный лимит, бросает дневной."""
     body = {"model": model, "messages": messages, "temperature": 0.2,
             "response_format": {"type": "json_object"}}
@@ -56,11 +59,17 @@ def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
             "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
             "User-Agent": USER_AGENT, "Accept": "application/json"})
         try:
-            with opener(req, timeout=180) as r:
+            if before_send is not None:
+                before_send()
+            response = (open_cloud(req, timeout=180, cloud_proxy=cloud_proxy)
+                        if opener is None else opener(req, timeout=180))
+            with response as r:
+                observe("groq", "llm", model, api_key, getattr(r, "headers", None))
                 raw = json.loads(r.read().decode("utf-8"))
             content = raw["choices"][0]["message"]["content"]
             return json.loads(content)
         except urllib.error.HTTPError as e:
+            observe("groq", "llm", model, api_key, e.headers)
             detail = e.read().decode("utf-8", "replace")[:500]
             if e.code == 429:
                 if "per day" in detail or "TPD" in detail or "RPD" in detail:
@@ -76,8 +85,8 @@ def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
                 sleep(5)
                 continue
             raise LLMError(f"{model}: HTTP {e.code}: {detail[:200]}") from e
-        except urllib.error.URLError as e:
-            last = LLMUnavailable(f"нет связи: {e.reason}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = LLMUnavailable(f"нет связи: {getattr(e, 'reason', e)}")
             sleep(5)
         except (KeyError, IndexError, json.JSONDecodeError) as e:
             last = LLMError(f"{model}: ответ не JSON")
@@ -87,16 +96,23 @@ def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
 class Chat:
     """Модели по порядку: при исчерпании лимита — следующая."""
 
-    def __init__(self, api_key: str, models: list[str], call=chat_json):
+    def __init__(self, api_key: str, models: list[str], call=None, *, before_send=None,
+                 cloud_proxy: str = ""):
         if not api_key:
             raise LLMError("не задан groq_api_key")
-        self.api_key, self.models, self.call = api_key, list(models), call
+        self.api_key = api_key
+        self.models = list(models)
+        self.call = call if call is not None else partial(
+            chat_json, before_send=before_send, cloud_proxy=cloud_proxy)
+        self.before_send = before_send
         self.used: list[str] = []
 
     def __call__(self, messages: list[dict]) -> dict:
         errors = []
         for model in list(self.models):
             try:
+                if self.before_send is not None:
+                    self.before_send()
                 out = self.call(messages, api_key=self.api_key, model=model)
                 if model not in self.used:
                     self.used.append(model)

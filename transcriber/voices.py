@@ -15,12 +15,15 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import wave
 from pathlib import Path
 
+from .atomic import write_text
+from .capture.session import Session, session_started
 from .config import ROOT
+from .diarize import disable_telemetry
 from .journal import parse_frontmatter
+from .privacy import enabled
 
 STORE = ROOT / "voices.json"
 SPANS = "speakers.json"          # кто когда говорил, пишет worker
@@ -55,16 +58,7 @@ def _read(path: Path) -> dict:
 
 
 def _write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    for i in range(10):
-        try:
-            tmp.replace(path)                # Windows не заменит файл, пока его читают
-            return
-        except PermissionError:
-            if i == 9:
-                raise
-            time.sleep(0.1)
+    write_text(path, json.dumps(data, ensure_ascii=False))
 
 
 def session_dir(archive: Path, md: str) -> Path | None:
@@ -72,8 +66,21 @@ def session_dir(archive: Path, md: str) -> Path | None:
     fm = parse_frontmatter(md)
     name = fm.get("session", "")
     archive = Path(archive)
-    if re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", name):
-        return archive / name if (archive / name).is_dir() else None
+    if name:
+        try:
+            session_started(name)
+        except ValueError:
+            return None
+        path = archive / name
+        if not path.is_dir():
+            return None
+        if "queue_id" in fm:
+            try:
+                if Session(path).read_meta().get("queue_id") != fm["queue_id"]:
+                    return None
+            except (OSError, ValueError):
+                return None
+        return path
     # записи до появления поля session: по дате с точностью до минуты
     date = fm.get("date", "").replace(" ", "_").replace(":", "-")
     if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d", date):
@@ -196,12 +203,36 @@ def forget_all(store: Path = None) -> None:
 
 
 # --- расчёт отпечатков ---
-def compute(session: Path, md: str) -> dict[str, list[float]]:
-    import numpy as np
-    import torch
+def voice_checkpoint(cfg=None) -> Path:
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import HfHubHTTPError
+
+    try:
+        return Path(hf_hub_download(MODEL, "pytorch_model.bin", local_files_only=True))
+    except FileNotFoundError:
+        if cfg is None or enabled(cfg):
+            raise
+    try:
+        return Path(hf_hub_download(MODEL, "pytorch_model.bin"))
+    except HfHubHTTPError as e:
+        raise OSError("Модель отпечатков голоса недоступна") from e
+
+
+def voice_inference(checkpoint: Path | None = None):
+    disable_telemetry()
     from pyannote.audio import Inference, Model
 
-    infer = Inference(Model.from_pretrained(MODEL), window="whole")
+    path = checkpoint if checkpoint is not None else voice_checkpoint()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return Inference(Model.from_pretrained(str(path)), window="whole")
+
+
+def compute(session: Path, md: str, checkpoint: Path | None = None) -> dict[str, list[float]]:
+    import numpy as np
+    import torch
+
+    infer = voice_inference(checkpoint)
     out: dict[str, list[float]] = {}
     with wave.open(str(track(session)), "rb") as f:
         rate = f.getframerate()
@@ -224,22 +255,24 @@ def compute(session: Path, md: str) -> dict[str, list[float]]:
     return out
 
 
-def analyze(session: Path, transcript: Path) -> bool:
+def analyze(session: Path, transcript: Path, *, cfg=None) -> bool:
     """Отпечатки записи в отдельном процессе. False — модель не установлена или сбой."""
     if (session / PRINTS).exists():
         return True
     exe = Path(sys.executable).with_name("python.exe")
     try:
+        checkpoint = voice_checkpoint(cfg)
         r = subprocess.run([str(exe if exe.exists() else sys.executable), "-m",
-                            "transcriber.voices", str(session), str(transcript)],
+                            "transcriber.voices", str(session), str(transcript), str(checkpoint)],
                            cwd=ROOT, capture_output=True, timeout=600,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired):
+    except (ImportError, OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
 
 
 if __name__ == "__main__":
     _session = Path(sys.argv[1])
-    _prints = compute(_session, Path(sys.argv[2]).read_text(encoding="utf-8"))
+    _checkpoint = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+    _prints = compute(_session, Path(sys.argv[2]).read_text(encoding="utf-8"), _checkpoint)
     _write(_session / PRINTS, _prints)

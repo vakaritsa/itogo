@@ -16,19 +16,27 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.2";
+    const string App = "Itogo", Version = "1.3";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
+    static readonly string[] UserFiles = { "config.json", "voices.json", "dictionary.json", "series.json",
+        @"tools\groq_proxy.py", @"python\Lib\site-packages\sitecustomize.py" };
 
     static string DefaultDir
     {
         get
         {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
+            {
+                string existing = k == null ? null : k.GetValue("InstallLocation") as string;
+                if (!string.IsNullOrWhiteSpace(existing) && Path.IsPathRooted(existing) && IsOurs(existing))
+                    return Path.GetFullPath(existing);
+            }
             return Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData), "Programs", App);
         }
@@ -41,11 +49,11 @@ static class Setup
         bool silent = args.Contains("/S", StringComparer.OrdinalIgnoreCase);
         bool links = !args.Contains("/NOLINKS", StringComparer.OrdinalIgnoreCase);
         string d = args.FirstOrDefault(a => a.StartsWith("/D=", StringComparison.OrdinalIgnoreCase));
-        string dir = d == null ? DefaultDir : Path.GetFullPath(d.Substring(3));
         bool setup = Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("payload.zip");
         try
         {
             if (!setup) return Uninstall(args, silent);
+            string dir = d == null ? DefaultDir : Path.GetFullPath(d.Substring(3));
             if (silent) { Install(dir, links, links, p => { }); return 0; }
             Application.Run(new Window(dir));
             return 0;
@@ -62,10 +70,10 @@ static class Setup
     {
         if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any() && !IsOurs(dir))
             throw new Exception("Папка занята другими файлами:\n" + dir);
-        StopApp(dir);
+        if (AppRunning(dir, false)) throw new Exception("Завершите запись и закройте Itogo и посредник. Затем повторите.");
         Directory.CreateDirectory(dir);
-        foreach (string p in Parts) Remove(Path.Combine(dir, p));
-        string root = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
+        string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
         using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
         using (var zip = new ZipArchive(s, ZipArchiveMode.Read))
         {
@@ -74,12 +82,9 @@ static class Setup
             {
                 string path = Path.GetFullPath(Path.Combine(dir, e.FullName));
                 if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
-                if (e.FullName.EndsWith("/")) Directory.CreateDirectory(path);
-                else
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    e.ExtractToFile(path, true);
-                }
+                if (e.FullName.EndsWith("/") || e.FullName.EndsWith("\\")) Directory.CreateDirectory(path);
+                else if (!File.Exists(path) || !UserFiles.Contains(path.Substring(root.Length), StringComparer.OrdinalIgnoreCase))
+                    InstallFile(e, path);
                 progress(++i * 100 / zip.Entries.Count);
             }
         }
@@ -88,6 +93,9 @@ static class Setup
             Link(Environment.SpecialFolder.Programs, dir);
             if (desktop) Link(Environment.SpecialFolder.DesktopDirectory, dir);
             if (autostart) Link(Environment.SpecialFolder.Startup, dir);
+        }
+        if (desktop || autostart || IsRegistered(dir))
+        {
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
             {
                 k.SetValue("DisplayName", App);
@@ -100,6 +108,32 @@ static class Setup
                 k.SetValue("NoRepair", 1);
             }
         }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string source, string destination, int flags);
+
+    static void InstallFile(ZipArchiveEntry entry, string path)
+    {
+        string folder = Path.GetDirectoryName(path);
+        Directory.CreateDirectory(folder);
+        string temporary = Path.Combine(folder, Path.GetRandomFileName());
+        try
+        {
+            entry.ExtractToFile(temporary, false);
+            // Обе копии на одном томе. MOVEFILE_REPLACE_EXISTING заменяет файл одним переименованием.
+            if (!MoveFileEx(temporary, path, 1))
+                throw new IOException("Не удалось обновить " + path,
+                    new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()));
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    static bool IsRegistered(string dir)
+    {
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
+            return k != null && string.Equals((k.GetValue("InstallLocation") as string ?? "").TrimEnd('\\', '/'),
+                dir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
     }
 
     static bool IsOurs(string dir)
@@ -137,20 +171,23 @@ static class Setup
     }
 
     // закрыть только ту копию, что запущена из этой папки
-    static void StopApp(string dir)
+    static bool AppRunning(string dir, bool stop)
     {
-        string root = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
+        string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
         foreach (string name in new[] { "pythonw", "python", "ffmpeg" })
             foreach (Process p in Process.GetProcessesByName(name))
                 try
                 {
                     if (p.MainModule.FileName.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                     {
+                        if (!stop) return true;
                         p.Kill();
                         p.WaitForExit(5000);
                     }
                 }
                 catch (Exception) { }          // чужой процесс, доступа нет
+        return false;
     }
 
     static void Remove(string dir)
@@ -180,7 +217,7 @@ static class Setup
         string dir = from.Substring(6);
         Thread.Sleep(700);
         if (!IsOurs(dir)) return 1;
-        StopApp(dir);
+        AppRunning(dir, true);
         foreach (string p in Parts) Remove(Path.Combine(dir, p));
         Remove(Path.Combine(dir, "logs"));
         foreach (string f in new[] { "config.json", "voices.json", "dictionary.json", "series.json",

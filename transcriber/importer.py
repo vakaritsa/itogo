@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import wave
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from .capture.session import Session
@@ -19,12 +19,9 @@ def import_file(src: Path, pending_dir: Path, title: str | None = None,
     """Ставит файл в очередь. Кидает RuntimeError, если звук не прочитался."""
     src, pending_dir = Path(src), Path(pending_dir)
     convert = convert or to_wav16k
-    started = (now or datetime.now()).replace(microsecond=0)
-    # папка сессии называется по секундам — два файла подряд не должны слиться
-    while (pending_dir / started.strftime("%Y-%m-%d_%H-%M-%S")).exists():
-        started += timedelta(seconds=1)
-    session = Session.create(pending_dir, started,
-                             source_app=title or src.stem, kind="mic")
+    session = Session.create(pending_dir, now or datetime.now(),
+                             source_app=title or src.stem, kind="mic",
+                             capture_mode="import")
     try:
         convert(src, session.mic_wav)
         with wave.open(str(session.mic_wav), "rb") as f:

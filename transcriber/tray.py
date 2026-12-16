@@ -24,6 +24,8 @@ TOOLBAR_W, BAR_H, PROMPT_H = 430, 52, 52
 
 def _asks(snap: dict) -> bool:
     """Есть ли над панелькой вопрос: тишина, созвон или готовый итог."""
+    if (snap.get("dictation") or {}).get("phase") in ("listen", "work"):
+        return False
     rec = snap["recorder"]
     if rec.get("ask_stop") and rec.get("state") == "recording":
         return True
@@ -57,11 +59,9 @@ def _recorder_thread(state: AppState, stop: threading.Event) -> None:
 
     from .capture.live_source import LiveSource
     from .capture.recorder import Recorder
-    from .capture.session import recover_orphans
 
     cfg = state.cfg.always_on
     cfg.pending_dir.mkdir(parents=True, exist_ok=True)
-    recover_orphans(cfg.pending_dir, cfg.min_segment_sec)
     rec = Recorder(source=_NoSource(), pending_dir=cfg.pending_dir,
                    silence_timeout_sec=cfg.silence_timeout_sec,
                    min_segment_sec=cfg.min_segment_sec, noise_floor=cfg.noise_floor,
@@ -103,17 +103,25 @@ def _recorder_thread(state: AppState, stop: threading.Event) -> None:
 def _worker_thread(state: AppState, stop: threading.Event) -> None:
     import logging
 
-    from .worker import sessions_to_work, process_session, prune_audio_archive
+    from .worker import finish_completed, sessions_to_work, process_session, prune_audio_archive
 
     while not stop.is_set():
         try:
             prune_audio_archive(state.cfg)
+            finish_completed(state.cfg, state.finish)
             for s in sessions_to_work(state.cfg.always_on.pending_dir):
+                if stop.is_set():
+                    return
                 state.set_processing(s.dir.name)
-                out = process_session(s, state.cfg)
-                state.set_processing(None)
-                if out is not None:
-                    state.finish(out)
+                try:
+                    out = process_session(s, state.cfg, scheduled=True)
+                except Exception:
+                    logging.exception("обработка %s", s.dir.name)
+                    continue
+                finally:
+                    state.set_processing(None)
+                if out is not None and not stop.is_set():
+                    finish_completed(state.cfg, state.finish)
             state.retry_ai(time.monotonic())
         except Exception:
             logging.exception("обработка записи")
@@ -186,6 +194,11 @@ def _corner() -> tuple[int, int]:
 
 
 def _status(snap: dict) -> str:
+    phase = (snap.get("dictation") or {}).get("phase")
+    if phase == "listen":
+        return "recording"
+    if phase == "work":
+        return "working"
     s = snap["recorder"]["state"]
     intake = snap["intake"]
     if snap["recorder"].get("device_error"):
@@ -307,12 +320,14 @@ def main() -> None:
 
     import webview
 
+    from .capture.session import recover_orphans
+
     cfg = load_config()
-    detect_fn = watcher = None
-    if cfg.always_on.detect_meetings:
-        from .capture.meetings import MeetingDetector, MeetingWatcher
-        detect_fn, watcher = MeetingDetector(), MeetingWatcher()
-    state = AppState(cfg, recorder=None, watcher=watcher, detect_fn=detect_fn)
+    recover_orphans(cfg.always_on.pending_dir, cfg.always_on.min_segment_sec)
+    from .capture.meetings import MeetingDetector, MeetingWatcher
+
+    state = AppState(cfg, recorder=None, watcher=MeetingWatcher(), detect_fn=MeetingDetector())
+    state.detect_enabled = cfg.always_on.detect_meetings
     stop = threading.Event()
     ui: dict = {"toolbar": None, "journal": None}
 
@@ -351,9 +366,22 @@ def main() -> None:
             state.toolbar_open()
 
 
+    from . import dictation_windows
+    from .dictation import Dictation
+    from .dictation_stt import transcribe as dictate
+
+    def notify_dictation(message):
+        try:
+            icon.notify(message, "Itogo · Диктовка")
+        except Exception:
+            logging.warning("Не удалось показать уведомление диктовки")
+
+    state.dictation = Dictation(state, stop, dictation_windows, dictate, notify_dictation)
+
     def quit_app(icon, item):
         logging.info("выход из меню")
         stop.set()
+        state.dictation.cancel()
         if state.recorder is not None:
             state.recorder.stop()            # сохраняем открытую запись
         icon.stop()
@@ -381,6 +409,12 @@ def main() -> None:
                                              lambda i, it: state.stop_recording(),
                                              visible=recording),
                             pystray.Menu.SEPARATOR,
+                            pystray.MenuItem("Диктовка · Ctrl+Alt+F9", None, enabled=False),
+                            pystray.MenuItem("Скопировать диктовку",
+                                             lambda i, it: state.dictation.copy_last()),
+                            pystray.MenuItem("Отменить и очистить · Ctrl+Alt+F10",
+                                             lambda i, it: state.dictation.cancel()),
+                            pystray.Menu.SEPARATOR,
                             pystray.MenuItem("Панелька записи", toggle_toolbar, default=True,
                                              checked=lambda item: state.toolbar_visible()),
                             pystray.MenuItem("Журнал и настройки", open_journal),
@@ -399,7 +433,7 @@ def main() -> None:
         # по умолчанию pywebview не даёт окну быть ниже 100px
         min_size=(TOOLBAR_W, BAR_H), frameless=True, easy_drag=False, on_top=True,
         shadow=False,                        # тень рисует пустую рамку вокруг точки
-        resizable=False, hidden=True, transparent=True)
+        resizable=False, hidden=True, focus=False, transparent=True)
 
     def keep_toolbar():
         """Alt+F4 на панельке прячет её, а не завершает программу."""
@@ -409,6 +443,7 @@ def main() -> None:
     ui["toolbar"].events.closing += keep_toolbar
     if not (cfg.deepgram_api_key or cfg.groq_api_key or cfg.always_on.privacy_mode):
         open_journal()                       # первый запуск: там экран ключей
+    threading.Thread(target=state.dictation.run, daemon=True, name="dictation-keys").start()
     threading.Thread(target=_updater, args=(state, icon, ui, stop), daemon=True).start()
     webview.start(icon=str(ROOT / "tools/launcher/app.ico"))                          # главный поток: окна до выхода
     logging.info("окна закрыты — завершение")

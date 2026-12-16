@@ -1,7 +1,6 @@
 """Общее состояние приложения: живая запись, приёмка, подшитые транскрипты."""
 from __future__ import annotations
 
-import json
 import threading
 from pathlib import Path
 
@@ -19,6 +18,7 @@ HEARD_SEC = 30           # созвон живой: в эти секунды г�
 class AppState:
     def __init__(self, cfg, recorder=None, watcher=None, detect_fn=None):
         self.cfg = cfg
+        self.dictation = None
         self.recorder = recorder
         self.watcher = watcher            # MeetingWatcher или None
         self.detect_fn = detect_fn        # () -> название созвона или None
@@ -124,9 +124,11 @@ class AppState:
             else:
                 new_rel = rel
             if res.get("failed_chunks"):
+                import time
+
                 with self._lock:
-                    self._ai_errors[new_rel] = ("ИИ разобрал не всё: кончился лимит "
-                                                "бесплатного Groq. Доделаю сам через полчаса.")
+                    self._ai_errors[new_rel] = "ИИ обработал часть записи. Повторю через полчаса."
+                    self._ai_next[new_rel] = time.monotonic() + RETRY_AI_SEC
             return True
         except Exception as e:
             logging.exception("ИИ-обработка %s", rel)
@@ -149,7 +151,8 @@ class AppState:
         path = Path(path)
         first = path.resolve().relative_to(root).as_posix()
         named = self.name_voices(path, analyze_fn)   # имена до ИИ: итоги пишутся по ним
-        self.enhance(path)                           # тихо пропустит, если ИИ выключен
+        if not parse_frontmatter(path.read_text(encoding="utf-8")).get("ai"):
+            self.enhance(path)
         with self._lock:
             rel = self._renamed.get(first, first)
         try:
@@ -182,9 +185,13 @@ class AppState:
             return {}
         md = Path(path).read_text(encoding="utf-8")
         session = voices.session_dir(self.cfg.always_on.archive_dir, md)
+        if session is None and "\nsession: " in md:
+            session = voices.session_dir(self.cfg.always_on.pending_dir, md)
         if session is None:
             return {}
-        if not (analyze_fn or voices.analyze)(session, Path(path)):
+        ok = (analyze_fn(session, Path(path)) if analyze_fn else
+              voices.analyze(session, Path(path), cfg=self.cfg))
+        if not ok:
             logging.info("голоса не посчитаны: нет локальных моделей или сбой")
             return {}
         here, prints = speakers(md), voices.prints(session)
@@ -205,13 +212,13 @@ class AppState:
     def retry_ai(self, now: float, enhance_fn=None) -> int:
         """Доделать ИИ-обработку, которую прервал лимит. Не чаще раза в RETRY_AI_SEC."""
         from .ai.enhance import ai_allowed
-        from .journal import list_entries
+        from .index import ai_pending
 
         if enhance_fn is None and not ai_allowed(self.cfg):
             return 0
         root = Path(self.cfg.always_on.root)
         done = 0
-        for e in list_entries(root):
+        for e in ai_pending(root):
             if not e.get("ai_todo") or now < self._ai_next.get(e["rel"], 0):
                 continue
             self._ai_next[e["rel"]] = now + RETRY_AI_SEC
@@ -277,6 +284,10 @@ class AppState:
     # --- видимость панельки ---
     def _toolbar_reason(self) -> str | None:
         """Событие, ради которого панелька показывается сама."""
+        if self.dictation:
+            phase = self.dictation.status()["phase"]
+            if phase != "idle":
+                return "dictation:" + phase
         rec = self._recorder_status()
         if rec.get("ask_stop"):
             return f"quiet:{rec.get('session')}"
@@ -321,8 +332,9 @@ class AppState:
             self._toolbar_dot, self._toolbar_event = False, None
             return "hidden"
         event = self._toolbar_reason()
-        fault = bool(self._recorder_status().get("device_error"))
-        if fault or event != self._toolbar_event or (
+        rec = self._recorder_status()
+        fault = bool(rec.get("device_error") or rec.get("audio_warning"))
+        if fault or (event or "").startswith("dictation:") or event != self._toolbar_event or (
                 self._toolbar_touched is None):
             self._toolbar_event, self._toolbar_touched = event, now
             self._toolbar_dot, self._toolbar_hover_since = False, None
@@ -405,6 +417,8 @@ class AppState:
         return self.recorder.status()
 
     def _intake(self) -> list[dict]:
+        from .work_queue import read_queue_meta
+
         pending = self.cfg.always_on.pending_dir
         with self._lock:
             processing = self._processing
@@ -414,9 +428,8 @@ class AppState:
         for d in sorted(Path(pending).iterdir()):
             if not d.is_dir() or not (d / META).exists():
                 continue
-            try:
-                meta = Session(dir=d).read_meta()
-            except (json.JSONDecodeError, OSError):
+            meta = read_queue_meta(Session(dir=d), warn=False)
+            if meta is None:
                 continue
             state = meta.get("state")
             if state in ("recording", "done"):
@@ -450,6 +463,7 @@ class AppState:
         with self._lock:
             meeting = dict(self._meeting)
         return {
+            "dictation": self.dictation.status() if self.dictation else None,
             "toolbar_visible": self.toolbar_visible(),
             "ai": self._ai_status(),
             "meeting": meeting,

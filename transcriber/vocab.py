@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import unicodedata
 from pathlib import Path
@@ -96,10 +95,9 @@ def save(entries: list[dict], path: Path | None = None) -> list[dict]:
     """Проверить и записать атомарно: сбой посреди записи не съест словарь."""
     path = Path(path or STORE)
     entries = check(entries)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"entries": entries}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    from .atomic import write_text
+
+    write_text(path, json.dumps({"entries": entries}, ensure_ascii=False, indent=1))
     return entries
 
 

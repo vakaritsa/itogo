@@ -13,7 +13,9 @@ from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from .atomic import lock_for, write_text
 from .capture.recorder import KINDS
+from . import library_api
 from . import brand, keys, settings, share, vocab, voices, winshell
 from .ai.enhance import raw_path
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
@@ -52,9 +54,7 @@ def build_app(state) -> FastAPI:
     def api_state(full: bool = True):
         return state.snapshot(full=full)
 
-    @app.get("/api/journal")
-    def api_journal():
-        return list_entries(state.cfg.always_on.root)
+    library_api.register(app, state)
 
     @app.get("/api/transcript", response_class=PlainTextResponse)
     def api_transcript(rel: str):
@@ -151,28 +151,29 @@ def build_app(state) -> FastAPI:
     @app.post("/api/transcript/rename_speaker")
     def api_rename_speaker(body: dict = Body(default={})):
         path = _entry(body)
-        try:
-            text = rename_speaker(path.read_text(encoding="utf-8"),
-                                  str(body.get("old", "")), str(body.get("new", "")))
-        except RenameError as e:
-            raise HTTPException(400, str(e))
-        session = voices.session_dir(state.cfg.always_on.archive_dir, text)
-        if session is not None and getattr(state.cfg, "voice_names", True):
+        with lock_for(path):
             try:
-                voices.remember(session, path.read_text(encoding="utf-8"),
-                                str(body["old"]), str(body["new"]).strip())
-            except OSError:
-                pass                        # имя в тексте важнее отпечатка
-        path.write_text(text, encoding="utf-8")
-        # исходник подписываем так же — иначе повторная обработка вернёт «Спикер 1»
-        raw = raw_path(path)
-        if raw.exists():
-            try:
-                raw.write_text(rename_speaker(raw.read_text(encoding="utf-8"),
-                                              str(body.get("old", "")),
-                                              str(body.get("new", ""))), encoding="utf-8")
-            except RenameError:
-                pass
+                text = rename_speaker(path.read_text(encoding="utf-8"),
+                                      str(body.get("old", "")), str(body.get("new", "")))
+            except RenameError as e:
+                raise HTTPException(400, str(e))
+            session = voices.session_dir(state.cfg.always_on.archive_dir, text)
+            if session is not None and getattr(state.cfg, "voice_names", True):
+                try:
+                    voices.remember(session, path.read_text(encoding="utf-8"),
+                                    str(body["old"]), str(body["new"]).strip())
+                except OSError:
+                    pass                        # имя в тексте важнее отпечатка
+            write_text(path, text, encoding="utf-8")
+            # исходник подписываем так же — иначе повторная обработка вернёт «Спикер 1»
+            raw = raw_path(path)
+            if raw.exists():
+                try:
+                    write_text(raw, rename_speaker(raw.read_text(encoding="utf-8"),
+                                                  str(body.get("old", "")),
+                                                  str(body.get("new", ""))), encoding="utf-8")
+                except RenameError:
+                    pass
         return {"ok": True}
 
     @app.post("/api/transcript/enhance")
@@ -271,19 +272,29 @@ def build_app(state) -> FastAPI:
         title = clean_title(body.get("title", ""))
         if not title:
             raise HTTPException(400, "Название не может быть пустым")
-        path.write_text(set_title(path.read_text(encoding="utf-8"), title), encoding="utf-8")
-        path = rename_file(path)
+        with lock_for(path):
+            write_text(path, set_title(path.read_text(encoding="utf-8"), title), encoding="utf-8")
+            path = rename_file(path)
         return {"rel": f"{path.parent.name}/{path.name}"}
 
     @app.post("/api/transcript/task")
     def api_transcript_task(body: dict = Body(default={})):
         path = _entry(body)
-        try:
-            text = check_task(path.read_text(encoding="utf-8"), int(body.get("index", -1)),
-                              bool(body.get("done")))
-        except (ValueError, TypeError) as e:
-            raise HTTPException(400, "Такой задачи нет — обновите запись") from e
-        path.write_text(text, encoding="utf-8")
+        with lock_for(path):
+            try:
+                from .tasks import read_tasks
+
+                md = path.read_text(encoding="utf-8")
+                number = int(body.get("index", -1))
+                if not body.get("key") and "expected_text" in body:
+                    tasks = read_tasks(md)
+                    if (not 0 <= number < len(tasks)
+                            or tasks[number]["text"] != body["expected_text"]):
+                        raise HTTPException(409, "Задачи изменились. Обновите запись")
+                text = check_task(md, number, bool(body.get("done")), key=body.get("key"))
+            except (ValueError, TypeError) as e:
+                raise HTTPException(400, "Такой задачи нет — обновите запись") from e
+            write_text(path, text, encoding="utf-8")
         return {"ok": True}
 
     @app.post("/api/transcript/share")
@@ -356,7 +367,7 @@ def build_app(state) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/import")
-    async def api_import(file: UploadFile = File(...)):
+    def api_import(file: UploadFile = File(...)):
         """Готовый аудиофайл — в очередь на расшифровку."""
         import tempfile
 
@@ -364,9 +375,9 @@ def build_app(state) -> FastAPI:
 
         name = Path(file.filename or "запись").name
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / name
+            src = Path(tmp) / ("audio" + Path(name).suffix)
             with src.open("wb") as f:
-                while chunk := await file.read(1 << 20):
+                while chunk := file.file.read(1 << 20):
                     f.write(chunk)
             try:
                 session = import_file(src, state.cfg.always_on.pending_dir,

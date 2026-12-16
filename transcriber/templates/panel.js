@@ -116,8 +116,8 @@ function renderStatus(s) {
     $('lv-sys').style.scale = `${r.level_sys || 0} 1`;
     $('lv-sys-l').hidden = $('lv-sys-b').hidden = r.kind === 'mic';
   }
-  $('notice').hidden = !r.device_error;
-  if (r.device_error) $('notice').textContent = 'Нет звука: ' + r.device_error;
+  const warning = r.audio_warning || (r.device_error ? 'Нет звука: ' + r.device_error : '');
+  if ($('notice').textContent !== warning) $('notice').textContent = warning;
 }
 document.querySelectorAll('[data-kind]').forEach(b => b.onclick = async () => {
   try {
@@ -167,21 +167,44 @@ function renderQueue(items) {
 
 /* ---------- список встреч ---------- */
 let entries = [], selected = null, lastEntries = null;
+let searchTimer, searchRequest = 0, searchResult = null;
 const nameOf = (e) => e.title || (e.preview ? `«${e.preview}»` : 'Без речи');
+const query = () => $('search').value.trim();
 function renderEntries() {
-  const q = $('search').value.trim().toLowerCase();
-  const shown = entries.filter(e => !q ||
-    [e.title, e.topic, e.preview, e.source_app, e.date, ...(e.participants || [])].join(' ').toLowerCase().includes(q));
+  const q = query(), matches = searchResult?.q === q ? searchResult : null;
+  const shown = q ? matches?.entries || [] : entries;
+  const empty = !q ? 'Здесь появятся ваши встречи' : !matches ? 'Ищу по тексту встреч…'
+    : matches.error ? 'Поиск недоступен. <button class="text-btn" id="search-retry">Повторить</button>' : 'Ничего не нашлось';
   let day = '';
   $('entries').innerHTML = shown.map(e => {
     const d = dayText(e.date), head = d !== day ? `<div class="day">${d}</div>` : '';
     day = d;
     return `${head}<button class="entry ${e.title ? '' : 'plain'}" data-rel="${esc(e.rel)}" aria-current="${e.rel === selected}">
-      <b>${esc(nameOf(e))}</b>${e.topic ? `<small>${esc(e.topic)}</small>` : ''}<small>${esc([e.source_app, e.date.slice(11), durText(e.duration)].filter(Boolean).join(', '))}</small></button>`;
-  }).join('') || `<div class="none">${entries.length ? 'Ничего не нашлось' : 'Здесь появятся ваши встречи'}</div>`;
+      <b>${esc(nameOf(e))}</b>${e.topic ? `<small>${esc(e.topic)}</small>` : ''}
+      <small>${esc([e.source_app, (e.date || '').slice(11), durText(e.duration), e.project].filter(Boolean).join(', '))}</small>
+      ${q && e.match ? `<small class="match">${esc(e.match)}</small>` : ''}</button>`;
+  }).join('') || `<div class="none">${empty}</div>`;
   $('entries').querySelectorAll('.entry').forEach(b => b.onclick = () => openEntry(b.dataset.rel));
+  if ($('search-retry')) $('search-retry').onclick = () => scheduleSearch(0);
 }
-$('search').oninput = renderEntries;
+async function findEntries(q, mine) {
+  try {
+    const list = await api('journal?q=' + encodeURIComponent(q), null, 'GET');
+    if (mine === searchRequest) searchResult = { q, entries: list };
+  } catch (e) {
+    if (mine === searchRequest && searchResult?.q !== q) searchResult = { q, error: true };
+  }
+  if (mine === searchRequest) renderEntries();
+}
+function scheduleSearch(delay) {
+  clearTimeout(searchTimer);
+  const q = query(), mine = ++searchRequest;
+  if (q) searchTimer = setTimeout(() => findEntries(q, mine), delay);
+}
+$('search').oninput = () => {
+  searchResult = null;
+  renderEntries(); scheduleSearch(220);
+};
 
 /* ---------- разбор файла ---------- */
 function parseMd(text) {
@@ -232,26 +255,45 @@ function logHtml(turns, people, total) {
     <div class="plot" id="plot" title="Перейти к этому месту разговора">
       <svg viewBox="0 0 ${W} ${people.length * H}" preserveAspectRatio="none" aria-hidden="true"><g>${grid}</g><g class="ink">${ink}</g></svg>
       <i class="cursor" id="cursor" style="left:0"></i></div>
-    <div class="scale">${marks}<span style="left:100%">${clock(total)}</span></div></div></div>`;
+    <div class="scale">${marks}<span style="left:100%">${clock(total)}</span></div></div>
+    <div class="listen" id="listen" hidden><span id="listen-title"></span>
+      <button class="btn square" id="listen-close" type="button" aria-label="Закрыть аудио">${icon('close')}</button>
+      <audio id="listen-audio" controls preload="none" aria-labelledby="listen-title"></audio>
+      <div class="listen-error" id="listen-error" role="status" hidden></div></div></div>`;
 }
 
 /* ---------- встреча ---------- */
 const rawRel = (rel) => rel.replace(/([^/]+)$/, '_raw/$1');
 const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
 let showRaw = false, aiState = { working: [], errors: {} }, ask = 0;
+function setPressedView(id) {
+  ['gear', 'dict-btn', 'overview-btn'].forEach(btn => $(btn).setAttribute('aria-pressed', btn === id));
+}
+const taskIdentity = (key, text) => key ? ` data-task-key="${esc(key)}"` : ` data-task-text="${esc(text)}"`;
+function wireTasks(container, rel, saved) {
+  container.querySelectorAll('[data-task]').forEach(c => c.onchange = async () => {
+    const done = c.checked, { task, taskKey, taskText } = c.dataset;
+    c.disabled = true;
+    try { await api('transcript/task', { rel: rel || c.dataset.rel, index: +task, key: taskKey, expected_text: taskText, done }); saved?.(); }
+    catch (e) { c.checked = !done; fail(e); }
+    finally { c.disabled = false; }
+  });
+}
 
 async function openEntry(rel, opts = {}) {
   const fresh = rel !== selected || opts.auto, top = fresh ? 0 : $('sheet').scrollTop;
   if (fresh) showRaw = false;
   if (opts.raw !== undefined) showRaw = opts.raw;
+  if (opts.task !== undefined) showRaw = false;
   selected = rel;
-  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', false);
+  setPressedView();
   if (!opts.auto) document.body.classList.add('reading');
   renderEntries();
-  const mine = ++ask, entry = entries.find(e => e.rel === rel) || {};
+  const mine = ++ask, entry = entries.find(e => e.rel === rel) || searchResult?.entries?.find(e => e.rel === rel) || {};
   const r = await fetch('/api/transcript?rel=' + encodeURIComponent(showRaw ? rawRel(rel) : rel)).catch(() => null);
   const text = r && r.ok ? await r.text() : null;
   if (mine !== ask) return;                         // уже открыли другую встречу
+  stopPlayback();
   if (text === null) { blank('Файл не найден', 'Возможно, его удалили или переименовали в папке.'); return; }
   const { fm, turns, digest } = parseMd(text);
   const people = [...new Set(turns.map(t => t.who))], last = turns[turns.length - 1];
@@ -260,11 +302,18 @@ async function openEntry(rel, opts = {}) {
   const sum = showRaw ? [] : digest.filter(d => d.items.length);
   const note = working ? '<div class="say">ИИ приводит текст в порядок и пишет итоги. Обычно до пары минут.</div>'
     : err ? `<div class="say bad">${esc(err)}</div>`
-    : fm.ai_todo ? '<div class="say bad">ИИ разобрал не всё: кончился дневной лимит бесплатного Groq. Доделаю сам, как только лимит восстановится.</div>'
+    : fm.ai_todo ? '<div class="say bad">ИИ обработал часть записи. Программа повторит попытку автоматически.</div>'
     : showRaw ? '<div class="say">Исходный текст, как его услышал распознаватель.</div>' : '';
   const known = Object.values((aiState.auto_named || {})[rel] || {}).join(', ');
-  const item = (i) => i.task === undefined ? `<li>${inline(i.text)}</li>`
-    : `<li><label><input type="checkbox" data-task="${i.task}" ${i.done ? 'checked' : ''}><span>${inline(i.text)}</span></label></li>`;
+  const item = (i) => {
+    if (i.task === undefined) return `<li>${inline(i.text)}</li>`;
+    const key = entry.task_texts?.[i.task] === i.text ? entry.task_keys?.[i.task] : undefined;
+    return `<li class="task-place"><label><input type="checkbox" data-task="${i.task}"${taskIdentity(key, i.text)}
+      ${i.done ? 'checked' : ''}><span>${inline(i.text)}</span></label></li>`;
+  };
+  const projects = [...new Set(entries.map(e => e.project).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
+  const timestamp = (t) => entry.audio === false ? `<time>${esc(t.ts)}</time>`
+    : `<button class="turn-play" type="button" data-listen="${t.at}" aria-label="Послушать с ${esc(t.ts)}">${icon('play')}<time>${esc(t.ts)}</time></button>`;
 
   $('sheet').innerHTML = `<div class="wrap"><button class="btn back" id="back">К списку</button>
     <div class="head"><div><h1><button id="title" title="Переименовать">${esc(nameOf(entry.rel ? entry : fm))}</button></h1>
@@ -276,19 +325,32 @@ async function openEntry(rel, opts = {}) {
           ${entry.raw ? `<button id="a-raw">${showRaw ? 'Показать обработанный текст' : 'Показать исходный текст'}</button>` : ''}
           <button id="a-open">Открыть файл</button><button id="a-reveal">Показать в папке</button>
           <button class="del" id="a-del">Удалить</button></div></div></div>
-    ${note}${known ? `<div class="say">Узнал по голосу: ${esc(known)}. Если ошибся, нажмите на имя в ленте.</div>` : ''}<div id="series"></div><div id="ppl"></div>${turns.length ? logHtml(turns, people, total) : ''}
+    <form class="project" id="project-form"><label for="project-name">Проект</label>
+      <input class="field" id="project-name" list="project-list" value="${esc(entry.project ?? fm.project)}" placeholder="Без проекта" autocomplete="off">
+      <datalist id="project-list">${projects.map(project => `<option value="${esc(project)}">`).join('')}</datalist>
+      <button class="btn" id="project-save" disabled>Сохранить</button></form>
+    ${note}${known ? `<div class="say">Узнал по голосу: ${esc(known)}. Если ошибся, нажмите на имя в ленте.</div>` : ''}
+    <div id="series"></div><div id="series-comparison"></div><div id="ppl"></div>${turns.length ? logHtml(turns, people, total) : ''}
     <div class="cols ${sum.length ? 'two' : ''}">
       ${sum.length ? `<section class="sum">${sum.map(d => `<h2>${esc(d.title)}</h2><ul>${d.items.map(item).join('')}</ul>`).join('')}</section>` : ''}
-      <section class="talk"><h2>Разговор</h2>${turns.map(t => `<div class="turn">
-        <div class="who" style="--c:${lane(people.indexOf(t.who))}"><i></i>${esc(t.who)} <time>${esc(t.ts)}</time></div><p>${esc(t.text)}</p></div>`).join('')
+      <section class="talk"><h2>Разговор</h2>${turns.length && entry.audio === false ? '<p class="d audio-missing">Аудио недоступно</p>' : ''}
+      ${turns.map(t => `<div class="turn">
+        <div class="who" style="--c:${lane(people.indexOf(t.who))}"><i></i>${esc(t.who)} ${timestamp(t)}</div><p>${esc(t.text)}</p></div>`).join('')
         || '<p>Речь не распознана: на записи тишина или неразборчивый шум.</p>'}</section></div></div>`;
   $('sheet').onscroll = null;
-  if (turns.length) wireLog(turns, total, fresh);
+  if (turns.length) {
+    wireLog(turns, total, fresh);
+    wirePlayback(rel);
+  }
   $('sheet').scrollTop = top;
   if (!showRaw && !working && people.some(p => /^Спикер \d+$/.test(p))) whoSpoke(rel, people, mine);
-  if (!showRaw) seriesAsk(rel, mine);
+  if (!showRaw) {
+    seriesAsk(rel, mine);
+    seriesCompare(rel, mine);
+  }
 
-  $('back').onclick = () => document.body.classList.remove('reading');
+  $('back').onclick = () => { stopPlayback(); document.body.classList.remove('reading'); };
+  wireProject(rel);
   $('a-share').onclick = () => openShare(rel, sum.map(d => d.title));
   $('a-more').onclick = (e) => { e.stopPropagation(); menu($('menu').hidden); };
   $('a-ai').onclick = async () => {
@@ -320,8 +382,30 @@ async function openEntry(rel, opts = {}) {
       toast(`«${old}» теперь «${v}»`); await loadEntries(true);
     });
   });
-  document.querySelectorAll('[data-task]').forEach(c => c.onchange = () =>
-    api('transcript/task', { rel, index: +c.dataset.task, done: c.checked }).catch(e => { c.checked = !c.checked; fail(e); }));
+  wireTasks($('sheet'), rel);
+  if (opts.task !== undefined) {
+    const task = $('sheet').querySelector(`[data-task="${+opts.task}"]`);
+    if (task) { task.focus({ preventScroll: true }); task.closest('li').scrollIntoView({ block: 'center' }); }
+  }
+}
+function wireProject(rel) {
+  const input = $('project-name'), save = $('project-save');
+  let project = input.value;
+  input.oninput = () => { save.disabled = input.value.trim() === project; };
+  $('project-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const value = input.value.trim();
+    if (value === project || input.readOnly) return;
+    input.readOnly = true; save.disabled = true;
+    try {
+      const result = await api('transcript/project', { rel, project: value });
+      project = result.project ?? value;
+      input.value = project;
+      await loadEntries(true);
+      toast('Проект сохранён');
+    } catch (err) { fail(err); }
+    finally { input.readOnly = false; input.oninput(); }
+  };
 }
 /* ---------- регулярный созвон ---------- */
 async function seriesAsk(rel, mine) {
@@ -334,7 +418,7 @@ async function seriesAsk(rel, mine) {
       Как назвать эти встречи? Название получат и прошлые, и следующие.</p>
     <form><input class="field" value="Планёрка" aria-label="Название регулярного созвона"><button class="btn main">Назвать</button>
       <button class="btn" type="button" id="series-no">Не повторяется</button></form></section>`;
-  if ($('log')) $('sheet').style.setProperty('--stick', $('log').offsetHeight + 'px');
+  updateLogHeight();
   $('series').querySelector('form').onsubmit = async (e) => {
     e.preventDefault();
     const name = e.target.querySelector('input').value.trim();
@@ -347,10 +431,60 @@ async function seriesAsk(rel, mine) {
   };
   $('series-no').onclick = () => api('series', { ignore: s.key }).then(() => { $('series').innerHTML = ''; }, fail);
 }
+async function seriesCompare(rel, mine) {
+  const result = await api('series/compare?rel=' + encodeURIComponent(rel), null, 'GET').catch(() => null);
+  const previous = result?.previous;
+  if (mine !== ask || !previous) return;
+  const sections = [
+    ['Новые пункты', result.added], ['Пункты прошлой встречи', result.removed], ['Открытые задачи с прошлой встречи', result.open_tasks],
+  ].filter(([, items]) => items.length);
+  $('series-comparison').innerHTML = `<details class="series-compare"><summary>Сравнение с прошлой встречей</summary>
+    <div class="meta"><button class="text-btn" id="previous-meeting">${esc(previous.title || 'Прошлая встреча')}</button>
+      <span>${esc(dayText(previous.date))}</span></div>
+    ${sections.map(([title, items]) => `<h3>${title}</h3><ul>${items.map(item => `<li>${inline(item)}</li>`).join('')}</ul>`).join('') ||
+      '<p class="d">Итоги и решения совпадают. Открытых задач с прошлой встречи нет.</p>'}</details>`;
+  $('previous-meeting').onclick = () => openEntry(previous.rel);
+}
+
+/* ---------- аудио ---------- */
+let player = null, playerButton = null, playbackRequest = 0;
+function stopPlayback() {
+  playbackRequest++;
+  if (player) {
+    player.pause(); player.onerror = null; player.removeAttribute('src'); player.load(); player = null;
+  }
+  if (playerButton) { playerButton.removeAttribute('aria-current'); playerButton = null; }
+  if ($('listen')) { $('listen').hidden = true; updateLogHeight(); }
+}
+function wirePlayback(rel) {
+  const audio = $('listen-audio'), error = $('listen-error');
+  $('listen-close').onclick = () => {
+    const button = playerButton;
+    stopPlayback(); button?.focus({ preventScroll: true });
+  };
+  $('sheet').querySelectorAll('[data-listen]').forEach(button => button.onclick = () => {
+    stopPlayback();
+    const mine = playbackRequest, start = +button.dataset.listen;
+    player = audio; playerButton = button;
+    button.setAttribute('aria-current', true);
+    $('listen-title').textContent = `Аудио с ${clock(start)}`;
+    $('listen').hidden = false; error.hidden = true; audio.hidden = false;
+    const unavailable = () => {
+      if (mine !== playbackRequest) return;
+      error.textContent = 'Не удалось воспроизвести этот фрагмент.';
+      error.hidden = false; audio.hidden = true;
+      button.removeAttribute('aria-current');
+      updateLogHeight();
+    };
+    audio.onerror = unavailable;
+    audio.src = `/api/transcript/audio?rel=${encodeURIComponent(rel)}&start=${start}`;
+    audio.play().catch(unavailable);
+    updateLogHeight(); $('log').scrollTop = $('log').scrollHeight;
+  });
+}
 
 /* ---------- кто говорил ---------- */
 const later = new Set();
-let player = null;
 async function whoSpoke(rel, people, mine) {
   if (later.has(rel)) return;
   const r = await api('transcript/people?rel=' + encodeURIComponent(rel), null, 'GET').catch(() => null);
@@ -362,7 +496,7 @@ async function whoSpoke(rel, people, mine) {
       <input class="field" list="known" placeholder="${p.guess ? 'Другое имя' : 'Имя'}" aria-label="Имя: ${esc(p.who)}"><button class="btn">Подписать</button></form>`).join('')}
     <datalist id="known">${r.known.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
     ${r.voice ? '<p class="d">Подпишите один раз, и на следующих встречах я предложу имя по голосу.</p>' : ''}</section>`;
-  if ($('log')) $('sheet').style.setProperty('--stick', $('log').offsetHeight + 'px');
+  updateLogHeight();
   $('ppl-later').onclick = () => { later.add(rel); $('ppl').innerHTML = ''; };
   $('ppl').querySelectorAll('form').forEach(f => {
     const old = f.dataset.who, name = async (v) => {
@@ -374,9 +508,10 @@ async function whoSpoke(rel, people, mine) {
     const g = f.querySelector('[data-guess]'), play = f.querySelector('[data-play]');
     if (g) g.onclick = () => name(g.dataset.guess);
     if (play) play.onclick = () => {
-      if (player) player.pause();
+      stopPlayback();
+      const mine = playbackRequest;
       player = new Audio(`/api/transcript/sample?rel=${encodeURIComponent(rel)}&who=${encodeURIComponent(old)}`);
-      player.play().catch(() => toast('Аудио этой встречи уже удалено', true));
+      player.play().catch(() => { if (mine === playbackRequest) toast('Аудио этой встречи уже удалено', true); });
     };
   });
 }
@@ -410,9 +545,12 @@ function edit(btn, value, hint, save) {
 }
 
 // лента и текст связаны: клик ведёт к реплике, прокрутка двигает черту
+function updateLogHeight() {
+  $('sheet').style.setProperty('--stick', ($('log')?.offsetHeight || 0) + 'px');
+}
 function wireLog(turns, total, fresh) {
   const sheet = $('sheet'), plot = $('plot'), els = [...document.querySelectorAll('.turn')];
-  sheet.style.setProperty('--stick', $('log').offsetHeight + 'px');
+  updateLogHeight();
   if (fresh) plot.classList.add('enter');
   let hold = 0;
   const put = (t) => $('cursor').style.left = t / total * 100 + '%';
@@ -431,6 +569,7 @@ function wireLog(turns, total, fresh) {
   };
 }
 function blank(title, text, extra = '') {
+  stopPlayback();
   $('sheet').onscroll = null;
   $('sheet').innerHTML = `<div class="blank">${MARK}<h1>${esc(title)}</h1><p>${esc(text)}</p>${extra}</div>`;
 }
@@ -458,6 +597,64 @@ $('sh-reveal').onclick = () => shareDo('reveal').then(() => shared(), fail);
 $('sh-mail').onclick = () => copyText().then(() => shareDo('mail'))
   .then(() => shared('Текст скопирован, вставьте его в письмо через Ctrl+V'), fail);
 
+/* ---------- задачи и статистика ---------- */
+async function openOverview() {
+  const mine = ++ask;
+  stopPlayback(); selected = null; renderEntries(); setPressedView('overview-btn');
+  document.body.classList.add('reading');
+  $('sheet').onscroll = null;
+  $('sheet').innerHTML = `<div class="wrap set overview"><button class="btn back" id="back">К списку</button>
+    <h1>Задачи и статистика</h1><div id="overview-content"><p class="meta" role="status">Загружаю…</p></div></div>`;
+  $('sheet').scrollTop = 0;
+  $('back').onclick = home;
+  let data;
+  try { data = await api('overview', null, 'GET'); }
+  catch (e) {
+    if (mine !== ask) return;
+    $('overview-content').innerHTML = `<p class="meta err" role="alert">${esc(e.message)}</p><button class="btn" id="overview-retry">Повторить</button>`;
+    $('overview-retry').onclick = openOverview;
+    return;
+  }
+  if (mine !== ask) return;
+  const seconds = Math.max(0, Math.floor(data.duration_sec || 0));
+  const duration = [[Math.floor(seconds / 3600), 'ч'], [Math.floor(seconds % 3600 / 60), 'мин'], [seconds % 60, 'с']]
+    .filter(([n]) => n).map(([n, unit]) => `${n} ${unit}`).join(' ') || '0 с';
+  const projects = [...new Set(data.tasks.map(t => t.project).filter(Boolean))].sort((a,b) => a.localeCompare(b, 'ru'));
+  const filters = `<div class="task-filters">
+      <select class="field" id="task-project" aria-label="Проект"><option value="">Все проекты</option>
+      ${projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}</select>
+      <label><input id="task-open" type="checkbox"> Только открытые</label>
+      <small id="task-count" role="status"></small></div>`;
+  const tasks = data.tasks.map(t => `<li data-project="${esc(t.project)}"><label><input type="checkbox" data-task="${t.index}"${taskIdentity(t.key, t.text)} data-rel="${esc(t.rel)}"
+    ${t.done ? 'checked' : ''}><span>${inline(t.text)}</span></label>
+    <small><button class="text-btn" data-meeting="${esc(t.rel)}" data-index="${t.index}">${esc(t.title || 'Встреча без названия')}</button>
+      · ${esc([dayText(t.date), t.project].filter(Boolean).join(' · '))}</small></li>`).join('');
+  $('overview-content').innerHTML = `<dl class="overview-stats"><div><dt>Встреч в архиве</dt><dd>${Number(data.count).toLocaleString('ru-RU')}</dd></div>
+    <div><dt>Общая длительность</dt><dd>${duration}</dd></div></dl>
+    <h2>Задачи</h2>${tasks ? `${filters}<ul class="sum overview-tasks">${tasks}</ul>` : '<p class="d">В итогах встреч пока нет задач.</p>'}
+    ${data.quotas.length ? `<h2>Квоты</h2>${data.quotas.map(q => `<div class="opt"><span>${esc(q.label)}</span><span class="d">${esc(q.value)}</span></div>`).join('')}` : ''}
+    ${data.recovery_count ? `<h2>Восстановление записей</h2><div class="opt"><span>Незавершённых записей</span>
+      <span class="d">${Number(data.recovery_count).toLocaleString('ru-RU')}</span><button class="btn" id="recovery-open">Открыть папку</button></div>` : ''}`;
+  const content = $('overview-content');
+  function filterTasks() {
+    const project = $('task-project').value, open = $('task-open').checked;
+    let count = 0;
+    for (const row of content.querySelectorAll('li[data-project]')) {
+      row.hidden = !!((project && row.dataset.project !== project) || (open && row.querySelector('input').checked));
+      if (!row.hidden) count++;
+    }
+    $('task-count').textContent = count ? count + ' из ' + data.tasks.length : 'Нет подходящих задач';
+  }
+  if (tasks) {
+    $('task-project').onchange = $('task-open').onchange = filterTasks;
+    wireTasks(content, null, filterTasks);
+    filterTasks();
+  }
+  content.querySelectorAll('[data-meeting]').forEach(b => b.onclick = () => openEntry(b.dataset.meeting, { task: +b.dataset.index }));
+  if ($('recovery-open')) $('recovery-open').onclick = () => api('recovery/open').catch(fail);
+}
+$('overview-btn').onclick = () => $('overview-btn').getAttribute('aria-pressed') === 'true' ? home() : openOverview();
+
 /* ---------- настройки ---------- */
 const KEYS = [
   ['deepgram_api_key', 'Deepgram', 'Лучше всех разбирает речь и собеседников. На старте дают $200, дальше около $0.26 за час записи.', 'https://console.deepgram.com'],
@@ -478,6 +675,9 @@ const OPTS = [
   ['ai_summary', 'switch', 'Писать итоги и название', 'Кратко, решения и задачи. Работает вместе с предыдущим пунктом.'],
   ['privacy_mode', 'switch', 'Ничего не отправлять в интернет', 'Расшифровка только на этом компьютере: медленнее и хуже, без итогов.'],
   ['voice_names', 'switch', 'Узнавать собеседников по голосу', 'Голоса сравниваются на этом компьютере и никуда не отправляются.'],
+  ['Диктовка в другие приложения'],
+  ['dictation_auto_insert', 'switch', 'Вводить в активное поле', 'Ctrl+Alt+F9 — начать и закончить, Ctrl+Alt+F10 — отменить. До двух минут. Оставайтесь в том же поле. Если выключено, скопируйте текст из меню Itogo в трее в течение пяти минут.'],
+  ['dictation_cleanup', 'switch', 'Редактировать диктовку через ИИ', 'Пунктуация и оговорки. При включённой ИИ-обработке текст передаётся Groq. Приватный режим отключает облако.'],
   ['Программа'],
   ['autostart', 'switch', 'Запускать вместе с Windows', 'Значок сразу появится в трее.'],
 ];
@@ -509,13 +709,19 @@ async function openSettings() {
   try { s = await api('settings', null, 'GET'); } catch (e) { fail(e); return; }
   if (mine !== ask) return;
   const keep = $('gear').getAttribute('aria-pressed') === 'true' ? $('sheet').scrollTop : 0;
+  stopPlayback();
   selected = null; renderEntries();
-  $('gear').setAttribute('aria-pressed', true); $('dict-btn').setAttribute('aria-pressed', false);
+  setPressedView('gear');
   document.body.classList.add('reading'); $('sheet').onscroll = null;
   const control = (k, type, ch) => type === 'switch' ? `<input type="checkbox" role="switch" data-k="${k}" ${s[k] ? 'checked' : ''}>`
     : type === 'number' ? `<input class="field" type="number" min="${k === 'silence_ask_min' ? 0 : 1}" max="240" data-k="${k}" value="${s[k]}">`
     : `<select data-k="${k}">${ch.map(([v, l]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   $('sheet').innerHTML = `<div class="wrap set"><button class="btn back" id="back">К списку</button><h1>Настройки</h1>
+    <h2>Подключение</h2>
+    <form id="cloud-form"><label for="cloud-proxy">Прокси для облачных сервисов</label>
+      <p>Groq, Deepgram и проверка ключей. Оставьте поле пустым для системных настроек. Укажите адрес без логина и пароля.</p>
+      <input class="field" id="cloud-proxy" autocomplete="off" placeholder="http://proxy.local:18080" value="${esc(s.cloud_proxy || '')}">
+      <button class="btn" type="submit">Сохранить прокси</button></form>
     <h2>Ключи</h2>${keyHtml(s.keys, KEYS.filter(k => s.local || k[0] !== 'hf_token'))}
     ${OPTS.filter(o => s.local || !['voice_names', 'privacy_mode'].includes(o[0])).map(([k, type, t, d, ch]) => type ? `<label class="opt"><span>${t}</span><span class="d">${d}</span>${control(k, type, ch)}</label>` : `<h2>${k}</h2>`).join('')}
     ${s.local ? `<div class="opt"><span>Знакомые голоса</span><span class="d">${s.voices.length ? esc(s.voices.join(', ')) : 'Пока никого. Подпишите спикера во встрече, и голос запомнится.'}</span>
@@ -528,6 +734,14 @@ async function openSettings() {
   $('s-intro').onclick = intro;
   if ($('s-forget')) $('s-forget').onclick = () => armed($('s-forget'), 'Точно?', () => api('voices/forget').then(openSettings, fail));
   $('s-folder').onclick = () => api('open_folder').catch(fail);
+  $('cloud-form').onsubmit = async event => {
+    event.preventDefault();
+    try {
+      const cloud_proxy = $('cloud-proxy').value.trim();
+      await api('settings', { cloud_proxy });
+      toast(cloud_proxy ? 'Прокси сохранён' : 'Восстановлены системные настройки сети');
+    } catch (e) { fail(e); }
+  };
   wireKeys(openSettings);
   $('sheet').querySelectorAll('[data-k]').forEach(el => el.onchange = async () => {
     const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value;
@@ -561,8 +775,9 @@ async function openDictionary() {
   const mine = ++ask;
   try { dict = await api('dictionary', null, 'GET'); } catch (e) { fail(e); return; }
   if (mine !== ask) return;
+  stopPlayback();
   selected = null; renderEntries();
-  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', true);
+  setPressedView('dict-btn');
   document.body.classList.add('reading'); $('sheet').onscroll = null;
   const how = localStorage.getItem('dict-how') !== 'hidden';
   $('sheet').innerHTML = `<div class="wrap set dict"><button class="btn back" id="back">К списку</button><h1>Словарь</h1>
@@ -622,7 +837,7 @@ $('vimport-x').onclick = $('vimport-cancel').onclick = () => $('vimport').close(
 $('dict-btn').onclick = () => $('dict-btn').getAttribute('aria-pressed') === 'true' ? home() : openDictionary();
 
 async function home() {
-  $('gear').setAttribute('aria-pressed', false); $('dict-btn').setAttribute('aria-pressed', false);
+  setPressedView();
   document.body.classList.remove('reading');
   if (entries.length) { openEntry(entries[0].rel, { auto: true }); return; }
   const mine = ++ask, s = await api('settings', null, 'GET').catch(() => null);
@@ -637,8 +852,10 @@ async function home() {
 async function loadEntries(force) {
   try {
     const list = await api('journal', null, 'GET'), key = JSON.stringify(list), first = lastEntries === null;
-    if (force || key !== lastEntries) { lastEntries = key; entries = list; renderEntries(); }
-    if (first) home();
+    if (force || key !== lastEntries) {
+      lastEntries = key; entries = list; renderEntries(); scheduleSearch(0);
+    }
+    if (first && !ask) home();
   } catch (e) { /* программа перезапускается — спросим снова */ }
 }
 async function tick() {
@@ -647,7 +864,7 @@ async function tick() {
     renderStatus(s); renderQueue(s.intake || []);
     aiState = s.ai || { working: [], errors: {} };
     if (s.focus) { const f = await api('focus'); if (f.rel) { await loadEntries(true); openEntry(f.rel); return; } }
-    const typing = ['ppl', 'series'].some(id => $(id) && $(id).contains(document.activeElement));
+    const typing = ['ppl', 'series', 'project-form'].some(id => $(id)?.contains(document.activeElement));
     if (!selected || editing || typing) return;
     const moved = (aiState.renamed || {})[selected];
     if (moved) selected = moved;

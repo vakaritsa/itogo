@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
+from .atomic import write_text
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.json"
 
@@ -76,6 +78,9 @@ class Config:
     keyterms: list[str] = field(default_factory=list)   # термины для Deepgram и ИИ
     # ИИ-обработка готового транскрипта (бесплатные модели Groq): грамотный
     # текст без слов-паразитов и итоги — кратко, решения, задачи.
+    dictation_cleanup: bool = True
+    dictation_auto_insert: bool = True
+    dictation_model: str = "whisper-large-v3-turbo"
     ai_enabled: bool = True
     ai_summary: bool = True
     voice_names: bool = True             # узнавать собеседников по голосу, локально
@@ -84,6 +89,7 @@ class Config:
     offline_fallback: bool = True        # при обрыве связи считать локально
     offline_model: str = "small"         # в офлайне важнее скорость, чем качество
     always_on: AlwaysOn = field(default_factory=AlwaysOn)
+    cloud_proxy: str = ""
 
     @property
     def speakers(self) -> int | None:
@@ -113,4 +119,4 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
 
 
 def save_config(cfg: Config, path: Path = CONFIG_PATH) -> None:
-    path.write_text(json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_text(path, json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")

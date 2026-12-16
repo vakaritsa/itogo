@@ -1,10 +1,15 @@
 """Диаризация (кто когда говорит) через pyannote.audio 3.1."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from functools import partial
+from inspect import signature
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import Config
+from .privacy import enabled
 
 
 @dataclass
@@ -15,15 +20,46 @@ class SpeakerTurn:
 
 
 _PIPELINE_CACHE: dict[str, object] = {}
+_MODEL = "pyannote/speaker-diarization-3.1"
 
 
 class DiarizationUnavailable(RuntimeError):
     """Диаризация невозможна (нет токена/модели). Транскрипцию это не блокирует."""
 
 
+def disable_telemetry() -> None:
+    # pyannote.audio 4 отправляет длительность аудио и число спикеров.
+    os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
+
+
+def _cached_pipeline(dst: Path, default_plda: dict | None = None) -> Path:
+    import yaml
+    from huggingface_hub import hf_hub_download
+
+    cached = partial(hf_hub_download, local_files_only=True, token=False)
+    try:
+        source = cached(_MODEL, "config.yaml")
+        config = yaml.safe_load(Path(source).read_text(encoding="utf-8"))
+        params = config["pipeline"]["params"]
+        for key in ("segmentation", "embedding"):
+            params[key] = cached(params[key], "pytorch_model.bin")
+        # pyannote 4 загружает PLDA при создании pipeline с любым кластеризатором.
+        plda = params.get("plda", default_plda)
+        if plda:
+            location = {"subfolder": plda.get("subfolder"), "revision": plda.get("revision")}
+            cached(plda["checkpoint"], "xvec_transform.npz", **location)
+            matrix = cached(plda["checkpoint"], "plda.npz", **location)
+            params["plda"] = str(Path(matrix).parent)
+    except FileNotFoundError as e:
+        raise DiarizationUnavailable("Модель pyannote отсутствует в локальном кэше") from e
+    dst.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return dst
+
+
 def _get_pipeline(cfg: Config):
+    disable_telemetry()
     token = cfg.resolved_hf_token()
-    if not token:
+    if not token and not enabled(cfg):
         raise DiarizationUnavailable(
             "Не задан hf_token. Получите бесплатный токен на huggingface.co, "
             "примите условия модели pyannote/speaker-diarization-3.1 и впишите токен в config.json."
@@ -32,13 +68,17 @@ def _get_pipeline(cfg: Config):
         import torch
         from pyannote.audio import Pipeline
 
-        # В новых версиях pyannote параметр называется `token` (раньше — `use_auth_token`).
-        try:
-            pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", token=token)
-        except TypeError:
-            pipe = Pipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1", use_auth_token=token
-            )
+        token_arg = ("token" if "token" in signature(Pipeline.from_pretrained).parameters
+                     else "use_auth_token")
+        if enabled(cfg):
+            from pyannote.audio.pipelines import SpeakerDiarization
+
+            plda = signature(SpeakerDiarization).parameters.get("plda")
+            with TemporaryDirectory() as tmp:
+                checkpoint = _cached_pipeline(Path(tmp) / "config.yaml", plda.default if plda else None)
+                pipe = Pipeline.from_pretrained(str(checkpoint), **{token_arg: False})
+        else:
+            pipe = Pipeline.from_pretrained(_MODEL, **{token_arg: token})
         pipe.to(torch.device("cpu"))
         _PIPELINE_CACHE[token] = pipe
     return _PIPELINE_CACHE[token]

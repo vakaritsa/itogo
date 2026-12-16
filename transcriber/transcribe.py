@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config
+from .privacy import enabled
 
 
 @dataclass
@@ -36,9 +37,21 @@ def _get_model(cfg: Config):
 
     key = (cfg.model_size, cfg.compute_type)
     if key not in _MODEL_CACHE:
+        model = cfg.model_size
+        private = enabled(cfg)
+        if private:
+            from faster_whisper.utils import download_model
+
+            try:
+                if not Path(model).is_dir():
+                    model = download_model(model, local_files_only=True)
+                if not (Path(model) / "tokenizer.json").is_file():
+                    raise FileNotFoundError("tokenizer.json")
+            except FileNotFoundError as e:
+                raise RuntimeError(f"Модель Whisper {cfg.model_size} отсутствует в локальном кэше") from e
         # device=cpu; на CPU int8 — оптимальный баланс скорость/память
         _MODEL_CACHE[key] = WhisperModel(
-            cfg.model_size, device="cpu", compute_type=cfg.compute_type
+            str(model), device="cpu", compute_type=cfg.compute_type, local_files_only=private
         )
     return _MODEL_CACHE[key]
 

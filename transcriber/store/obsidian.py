@@ -34,7 +34,8 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def render(lines: list[Line], started: datetime, duration_sec: float,
-           source_app: str | None, engine: str, session: str = "") -> str:
+           source_app: str | None, engine: str, session: str = "",
+           *, queue_id: str | None = None) -> str:
     mapping = labels(lines)
     order, seen = [], set()
     for ln in lines:
@@ -48,12 +49,14 @@ def render(lines: list[Line], started: datetime, duration_sec: float,
         "---",
         f"date: {started.strftime('%Y-%m-%d %H:%M')}",
         f"duration: {_fmt_duration(duration_sec)}",
+        f"duration_sec: {max(0, round(duration_sec))}",
         f"source_app: {source_app or ''}",
         f"participants: [{participants}]",
         "project:",
         "tags: [встреча]",
         f"engine: {engine}",
         *([f"session: {session}"] if session else []),
+        *([f"queue_id: {queue_id}"] if queue_id else []),
         "---",
         "",
     ]

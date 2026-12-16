@@ -7,16 +7,31 @@ import logging
 import tempfile
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from . import speechpack, vocab
-from .capture.session import META, Session
+from .atomic import write_text
+from .capture.session import Session, session_started
 from .capture.vad import NOISE_FLOOR, voiced_frames, voiced_seconds
 from .capture.writer import to_opus
 from .cleanup import clean_segments, drop_echo, keep_voiced_segments
 from .config import load_config
+from .journal import parse_frontmatter
 from .merge import merge_tracks
 from .store.obsidian import labels, render, target_path
+from .work_queue import (
+    CLEANUP,
+    RESULT,
+    find_transcript,
+    finish_completed,
+    pending_sessions,
+    queue_lock,
+    read_queue_meta,
+    read_result,
+    record_completion,
+    write_json,
+)
 
 MAX_ATTEMPTS = 6
 # Groq берёт файл до 25 МБ (~2 ч Opus). Длинное режем: так и лимит не упрёмся,
@@ -41,45 +56,59 @@ def _put_away(session: Session, cfg, tries: int = 5) -> bool:
     Антивирус может на миг занять файл. Не вышло — запись остаётся в очереди
     с пометкой done, и перенос повторится при следующем обходе.
     """
-    if cfg.always_on.audio_retention_days <= 0:
-        session.discard()
-        return not session.dir.exists()
-    archive = cfg.always_on.archive_dir
-    archive.mkdir(parents=True, exist_ok=True)
+    discard = cfg.always_on.audio_retention_days <= 0
+    archive = session.dir.parent / CLEANUP if discard else cfg.always_on.archive_dir
+    target = archive / session.dir.name
+    for path in (session.dir / RESULT, *session.dir.glob("*.track.json"),
+                 *session.dir.glob("*.part[0-9]*.json")):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.info("не удалось очистить кэш записи %s: %s", session.dir.name, exc)
     for i in range(tries):
         try:
-            session.dir.rename(archive / session.dir.name)
+            archive.mkdir(parents=True, exist_ok=True)
+            session.dir.rename(target)
+            if discard:
+                Session(target).discard()
             return True
         except OSError as e:
-            log.info("архив занят, попытка %s: %s", i + 1, e)
-            time.sleep(0.3)
+            log.info("не удалось убрать запись %s: %s", session.dir.name, e)
+            if i + 1 < tries:
+                time.sleep(0.3)
     return False
 
 
 def prune_audio_archive(cfg, now: datetime | None = None) -> None:
     """Доносит готовое в архив и удаляет из него просроченное."""
     pending = cfg.always_on.pending_dir
-    for d in pending.iterdir() if pending.is_dir() else ():
-        try:
-            if (d / META).exists() and Session(d).read_meta().get("state") == "done":
-                _put_away(Session(d), cfg, tries=1)
-        except (ValueError, OSError):
-            continue
-    archive = cfg.always_on.archive_dir
-    if not archive.is_dir():
-        return
-    cutoff = (now or datetime.now()) - timedelta(
-        days=max(0, cfg.always_on.audio_retention_days))
-    for path in archive.iterdir():
-        if not path.is_dir() or path.is_symlink() or path.is_junction():
-            continue
-        try:
-            started = datetime.strptime(path.name, "%Y-%m-%d_%H-%M-%S")
-            session = Session(path)
-            if started < cutoff and session.read_meta()["started"] == started.isoformat():
-                session.discard()
-        except (ValueError, KeyError, OSError):
-            continue
+    with queue_lock(pending) as acquired:
+        if not acquired and pending.is_dir():
+            return
+        for session in pending_sessions(pending):
+            meta = read_queue_meta(session, warn=False)
+            if meta is not None and meta["state"] == "done":
+                _put_away(session, cfg, tries=1)
+        cleanup = pending / CLEANUP
+        if cleanup.is_dir() and not cleanup.is_symlink() and not cleanup.is_junction():
+            for path in cleanup.iterdir():
+                try:
+                    session_started(path.name)
+                except ValueError:
+                    continue
+                if path.is_dir() and not path.is_symlink() and not path.is_junction():
+                    Session(path).discard()
+        archive = cfg.always_on.archive_dir
+        cutoff = (now or datetime.now()) - timedelta(
+            days=max(0, cfg.always_on.audio_retention_days))
+        for session in pending_sessions(archive):
+            try:
+                started = session_started(session.dir.name)
+                if (started < cutoff
+                        and session.read_meta()["started"] == started.isoformat()):
+                    session.discard()
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
 
 
 def _wav_seconds(path: Path) -> float:
@@ -134,25 +163,46 @@ def _shift(seg, offset: float):
                    words=[Word(w.start + offset, w.end + offset, w.text) for w in seg.words])
 
 
+def _read_track(cache: Path) -> tuple[list, str] | None:
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if not isinstance(data["engine"], str) or not isinstance(data["segments"], list):
+            raise ValueError("недопустимый формат сегментов")
+        return [_seg_from_dict(d) for d in data["segments"]], data["engine"]
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError) as exc:
+        log.warning("пропускаю повреждённый кэш %s: %s", cache, exc)
+        return None
+
+
+def _write_track(cache: Path, segments: list, engine: str) -> None:
+    write_json(cache, {"engine": engine, "segments": [_seg_to_dict(s) for s in segments]})
+
+
 def _transcribe_track(wav: Path, name: str, session: Session, tmp: Path, cfg,
-                      stt_fn, to_opus_fn) -> tuple[list, str]:
+                      stt_fn, to_opus_fn, *, encoded: Path | None = None) -> tuple[list, str]:
     """Распознать дорожку целиком или частями с кэшем готовых частей в сессии."""
     if _wav_seconds(wav) <= SPLIT_OVER_SEC:
-        ogg = to_opus_fn(wav, tmp / f"{name}.ogg")
-        return stt_fn(Path(ogg), cfg)
+        cache = session.dir / f"{name}.track.json"
+        cached = _read_track(cache)
+        if cached is not None:
+            return cached
+        ogg = encoded if encoded is not None else to_opus_fn(wav, tmp / f"{name}.ogg")
+        segs, engine = stt_fn(Path(ogg), cfg)
+        _write_track(cache, segs, engine)
+        return segs, engine
     segments: list = []
     engine = "groq"
     for part, offset in _split_wav(wav, tmp, PART_SEC):
         cache = session.dir / f"{name}.{part.stem.rsplit('.', 1)[-1]}.json"
-        if cache.exists():
-            data = json.loads(cache.read_text(encoding="utf-8"))
-            segs, engine = [_seg_from_dict(d) for d in data["segments"]], data["engine"]
-        else:
+        cached = _read_track(cache)
+        if cached is None:
             ogg = to_opus_fn(part, tmp / f"{part.stem}.ogg")
             segs, engine = stt_fn(Path(ogg), cfg)
-            cache.write_text(json.dumps({"engine": engine,
-                                         "segments": [_seg_to_dict(x) for x in segs]},
-                                        ensure_ascii=False), encoding="utf-8")
+            _write_track(cache, segs, engine)
+        else:
+            segs, engine = cached
         segments += [_shift(x, offset) for x in segs]
     return segments, engine
 
@@ -253,6 +303,10 @@ def _defer(session: Session, meta: dict, e: Exception, now: datetime | None = No
         when = now + timedelta(minutes=min(MAX_BACKOFF_MIN, 2 ** (attempts - 1)))
         # RuntimeError — наши собственные понятные сообщения
         error = str(e) if type(e) is RuntimeError else f"{type(e).__name__}: {e}"
+        from .stt.groq_client import GroqUnavailable
+        from .stt.deepgram_client import DeepgramUnavailable
+        if isinstance(e, (GroqUnavailable, DeepgramUnavailable)) and str(e).startswith("нет связи"):
+            error = f"Нет связи с облаком. Проверьте сеть и прокси. Повтор в {when:%H:%M}"
     session.update_meta(state="failed", attempts=attempts, error=error,
                         retry_at=when.isoformat(timespec="seconds"))
 
@@ -263,7 +317,7 @@ def _due(meta: dict, now: datetime) -> bool:
         return True
     try:
         return datetime.fromisoformat(at) <= now
-    except ValueError:
+    except (ValueError, TypeError):
         return True
 
 
@@ -273,46 +327,39 @@ def sessions_to_work(pending_dir: Path, now: datetime | None = None) -> list[Ses
     Упавшие обязаны попадать сюда: иначе сессия, не улетевшая из-за обрыва
     связи, осталась бы в очереди навсегда.
     """
-    pending_dir = Path(pending_dir)
-    if not pending_dir.exists():
-        return []
     now = now or datetime.now()
     out: list[Session] = []
-    for d in sorted(pending_dir.iterdir()):
-        if not d.is_dir() or not (d / META).exists():
-            continue
-        s = Session(dir=d)
-        try:
-            meta = s.read_meta()
-        except (json.JSONDecodeError, OSError):
+    for session in pending_sessions(Path(pending_dir)):
+        meta = read_queue_meta(session)
+        if meta is None:
             continue
         state = meta.get("state")
         if state == "ready":
-            out.append(s)
+            out.append(session)
         elif (state == "failed" and int(meta.get("attempts", 0)) < MAX_ATTEMPTS
               and _due(meta, now)):
-            out.append(s)
+            out.append(session)
     return out
 
 
-def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
-                    to_opus_fn=None, voiced_fn=None, diarized_fn=None,
-                    refine_fn=None
-                    ) -> Path | None:
-    """Обрабатывает одну сессию. Возвращает путь к .md или None при сбое."""
+def _recognize(session: Session, cfg, meta: dict, started: datetime,
+               stt_fn, diarize_fn, to_opus_fn, voiced_fn, diarized_fn, refine_fn) -> dict:
     stt_fn = stt_fn or _default_stt
-    if diarized_fn is None and refine_fn is None:
+    if diarized_fn is None:
         from .settings import local_models
+        from .stt.router import _deepgram_first
 
-        if getattr(cfg, "voice_names", True) and local_models():
-            from .separate import refine as refine_fn
-    diarized_fn = diarized_fn or _default_diarized
+        if _deepgram_first(cfg):
+            diarized_fn = _default_diarized
+            if refine_fn is None and getattr(cfg, "voice_names", True) and local_models():
+                from .separate import refine
+
+                refine_fn = partial(refine, cfg=cfg)
     diarize_fn = diarize_fn or _default_diarize
     to_opus_fn = to_opus_fn or to_opus
     scan_mic_frames = voiced_fn is None
     voiced_fn = voiced_fn or voiced_seconds
 
-    meta = session.read_meta()
     # «Только микрофон» — разговор в комнате или телефон на громкой связи:
     # там говорят несколько людей, поэтому дорожка идёт путём собеседников
     # (с разделением по спикерам), а не подписывается целиком как «Вы».
@@ -320,120 +367,161 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
         own_wav, others_wav = None, session.mic_wav
     else:
         own_wav, others_wav = session.mic_wav, session.sys_wav
-    started = datetime.fromisoformat(meta["started"])
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            mic_segments: list = []
-            sys_segments: list = []
-            sys_turns: list = []
-            engines: list[str] = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        tmp = Path(directory)
+        mic_segments: list = []
+        sys_segments: list = []
+        sys_turns: list = []
+        engines: list[str] = []
 
-            # молчащие дорожки не распознаём — Whisper на тишине выдумывает текст
-            if own_wav is not None and own_wav.exists():
-                mic_frames = (voiced_frames(
-                    own_wav, noise_floor=getattr(cfg.always_on, "noise_floor", NOISE_FLOOR))
-                    if scan_mic_frames else None)
-                mic_voiced = (len(mic_frames) * 0.03 if mic_frames is not None
-                              else voiced_fn(own_wav))
-                if mic_voiced >= MIN_VOICED_SEC:
-                    if mic_frames is not None:
-                        mic_segments, eng = _transcribe_speech(
-                            own_wav, mic_frames, session, tmp, cfg, stt_fn, to_opus_fn)
-                        mic_segments = keep_voiced_segments(mic_segments, mic_frames)
-                    else:
-                        mic_segments, eng = _transcribe_track(
-                            own_wav, "mic", session, tmp, cfg, stt_fn, to_opus_fn)
-                    engines.append(eng)
-            talk_frames = None
-            if others_wav.exists() and scan_mic_frames:
-                floor = getattr(cfg.always_on, "noise_floor", NOISE_FLOOR)
-                talk_frames = voiced_frames(
-                    others_wav, noise_floor=floor if meta.get("kind") == "mic"
-                    else min(floor, SYS_NOISE_FLOOR))
-            talk_voiced = (len(talk_frames) * 0.03 if talk_frames is not None
-                           else voiced_fn(others_wav) if others_wav.exists() else 0.0)
-            if talk_voiced >= MIN_VOICED_SEC:
-                # долгие паузы не отправляем: меньше минут — меньше лимитов
-                talk_wav, pieces = (_pack_talk(others_wav, talk_frames, tmp)
-                                    if talk_frames is not None else (others_wav, None))
-                sys_ogg = Path(to_opus_fn(talk_wav, tmp / "sys.ogg"))
-                # собеседники: сначала облако со спикерами, иначе текст + pyannote
-                diarized = diarized_fn(sys_ogg, cfg)
-                if diarized is not None:
-                    sys_segments, sys_turns, eng = diarized
+        # молчащие дорожки не распознаём — Whisper на тишине выдумывает текст
+        if own_wav is not None and own_wav.exists():
+            mic_frames = (voiced_frames(
+                own_wav, noise_floor=getattr(cfg.always_on, "noise_floor", NOISE_FLOOR))
+                if scan_mic_frames else None)
+            mic_voiced = (len(mic_frames) * 0.03 if mic_frames is not None
+                          else voiced_fn(own_wav))
+            if mic_voiced >= MIN_VOICED_SEC:
+                if mic_frames is not None:
+                    mic_segments, eng = _transcribe_speech(
+                        own_wav, mic_frames, session, tmp, cfg, stt_fn, to_opus_fn)
+                    mic_segments = keep_voiced_segments(mic_segments, mic_frames)
                 else:
-                    # Deepgram только что отказал — второй раз не спрашиваем
-                    rest = copy.copy(cfg)
-                    rest.diarization_engine = "pyannote"
-                    sys_segments, eng = _transcribe_track(
-                        talk_wav, "sys-speech" if pieces else "sys", session, tmp,
-                        rest, stt_fn, to_opus_fn)
-                    sys_turns = diarize_fn(talk_wav, cfg)
-                    eng += "+pyannote" if sys_turns else ""
-                if pieces:
-                    gap = speechpack.TALK_GAP_SEC
-                    sys_segments = speechpack.unpack(sys_segments, pieces, gap_sec=gap)
-                    sys_turns = speechpack.unpack_turns(sys_turns, pieces)
-                if eng == "deepgram" and refine_fn is not None:
-                    sys_turns = refine_fn(others_wav, sys_turns, sys_segments, tmp)
+                    mic_segments, eng = _transcribe_track(
+                        own_wav, "mic", session, tmp, cfg, stt_fn, to_opus_fn)
                 engines.append(eng)
-            engine = "+".join(dict.fromkeys(engines)) or "none"
+        talk_frames = None
+        if others_wav.exists() and scan_mic_frames:
+            floor = getattr(cfg.always_on, "noise_floor", NOISE_FLOOR)
+            talk_frames = voiced_frames(
+                others_wav, noise_floor=floor if meta.get("kind") == "mic"
+                else min(floor, SYS_NOISE_FLOOR))
+        talk_voiced = (len(talk_frames) * 0.03 if talk_frames is not None
+                       else voiced_fn(others_wav) if others_wav.exists() else 0.0)
+        if talk_voiced >= MIN_VOICED_SEC:
+            # долгие паузы не отправляем: меньше минут — меньше лимитов
+            talk_wav, pieces = (_pack_talk(others_wav, talk_frames, tmp)
+                                if talk_frames is not None else (others_wav, None))
+            sys_ogg = None
+            diarized = None
+            if diarized_fn is not None:
+                sys_ogg = Path(to_opus_fn(talk_wav, tmp / "sys.ogg"))
+                diarized = diarized_fn(sys_ogg, cfg)
+            if diarized is not None:
+                sys_segments, sys_turns, eng = diarized
+            else:
+                # Если Deepgram не ответил, сразу пробуем следующий движок.
+                rest = copy.copy(cfg)
+                rest.diarization_engine = "pyannote"
+                sys_segments, eng = _transcribe_track(
+                    talk_wav, "sys-speech" if pieces else "sys", session, tmp,
+                    rest, stt_fn, to_opus_fn, encoded=sys_ogg)
+                sys_turns = diarize_fn(talk_wav, cfg)
+                eng += "+pyannote" if sys_turns else ""
+            if pieces:
+                gap = speechpack.TALK_GAP_SEC
+                sys_segments = speechpack.unpack(sys_segments, pieces, gap_sec=gap)
+                sys_turns = speechpack.unpack_turns(sys_turns, pieces)
+            if eng == "deepgram" and refine_fn is not None:
+                sys_turns = refine_fn(others_wav, sys_turns, sys_segments, tmp)
+            engines.append(eng)
+        engine = "+".join(dict.fromkeys(engines)) or "none"
 
-        mic_segments = clean_segments(mic_segments)
-        sys_segments = clean_segments(sys_segments)
-        mic_segments = drop_echo(mic_segments, sys_segments)
-        lines = merge_tracks(mic_segments, sys_segments, sys_turns)
-        # словарь: «как слышится → как писать», один проход по готовым репликам
-        fix = vocab.Replacer(vocab.current(cfg))
-        for ln in lines:
-            ln.text = fix(ln.text)
-        md = render(lines, started=started,
-                    duration_sec=float(meta.get("duration_sec", 0.0)),
-                    source_app=meta.get("source_app"), engine=engine,
-                    session=session.dir.name)
-        out = target_path(cfg.always_on.root, started, meta.get("source_app"))
-        out.write_text(md, encoding="utf-8")
-        # кто когда говорил — для узнавания голосов
-        names, spans = labels(lines), {}
-        for t in sys_turns:
-            if t.speaker in names:
-                spans.setdefault(names[t.speaker], []).append([round(t.start, 2),
-                                                               round(t.end, 2)])
-        if spans:
-            (session.dir / "speakers.json").write_text(
-                json.dumps(spans, ensure_ascii=False), encoding="utf-8")
-        session.update_meta(state="done")        # текст готов, второй раз не считать
+    mic_segments = clean_segments(mic_segments)
+    sys_segments = clean_segments(sys_segments)
+    mic_segments = drop_echo(mic_segments, sys_segments)
+    lines = merge_tracks(mic_segments, sys_segments, sys_turns)
+    # словарь: «как слышится → как писать», один проход по готовым репликам
+    fix = vocab.Replacer(vocab.current(cfg))
+    for ln in lines:
+        ln.text = fix(ln.text)
+    md = render(lines, started=started,
+                duration_sec=float(meta.get("duration_sec", 0.0)),
+                source_app=meta.get("source_app"), engine=engine,
+                session=session.dir.name, queue_id=meta.get("queue_id"))
+    names, spans = labels(lines), {}
+    for t in sys_turns:
+        if t.speaker in names:
+            spans.setdefault(names[t.speaker], []).append([round(t.start, 2), round(t.end, 2)])
+    return {"markdown": md, "speakers": spans}
+
+
+def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
+                    to_opus_fn=None, voiced_fn=None, diarized_fn=None,
+                    refine_fn=None, *, scheduled: bool = False) -> Path | None:
+    """Публикует транскрипт, возобновляя обработку после последнего сохранённого этапа."""
+    pending = cfg.always_on.pending_dir
+    with queue_lock(pending) as acquired:
+        if not acquired:
+            return None
+        meta = read_queue_meta(session)
+        if meta is None or meta["state"] not in ("ready", "failed"):
+            return None
+        if scheduled and meta["state"] == "failed" and (
+                int(meta.get("attempts", 0)) >= MAX_ATTEMPTS or not _due(meta, datetime.now())):
+            return None
+        started = datetime.fromisoformat(meta["started"])
+        root = cfg.always_on.root
+        queue_id = meta.get("queue_id")
+        folder = root / started.strftime("%Y-%m")
+        try:
+            result = read_result(session, queue_id)
+            output_name = result.get("output") if result is not None else None
+            preferred = folder / output_name if output_name is not None else None
+            out = (find_transcript(folder, session.dir.name, queue_id, preferred)
+                   if preferred is not None or queue_id is None else None)
+            if out is None and result is None:
+                result = _recognize(session, cfg, meta, started, stt_fn, diarize_fn,
+                                    to_opus_fn, voiced_fn, diarized_fn, refine_fn)
+                write_json(session.dir / RESULT, result)
+            if result is not None and result["speakers"]:
+                write_json(session.dir / "speakers.json", result["speakers"])
+            if out is None:
+                if preferred is not None and not preferred.exists() and not preferred.is_symlink():
+                    folder.mkdir(parents=True, exist_ok=True)
+                    out = preferred
+                else:
+                    out = target_path(root, started, meta.get("source_app"))
+                if out.name != output_name:
+                    result["output"] = out.name
+                    write_json(session.dir / RESULT, result)
+                write_text(out, result["markdown"])
+            record_completion(pending, session, out, queue_id)
+            session.update_meta(state="done", error=None, retry_at=None)
+        except Exception as exc:
+            try:
+                _defer(session, meta, exc)
+            except Exception:
+                log.exception("не удалось сохранить сбой записи %s", session.dir.name)
+            return None
+
         _put_away(session, cfg)
-    except Exception as e:
-        _defer(session, meta, e)
-        return None
-
-    return out
+        return out
 
 
 def _enhance_quietly(path: Path, cfg) -> None:
     from .ai.enhance import ai_allowed, enhance_file, make_chat
 
-    if not ai_allowed(cfg):
+    if not ai_allowed(cfg) or parse_frontmatter(path.read_text(encoding="utf-8")).get("ai"):
         return
-    try:
-        enhance_file(path, make_chat(cfg), vocab.ai_glossary(cfg),
-                     with_summary=cfg.ai_summary)
-    except Exception as e:
-        print(f"ИИ-обработка не удалась: {type(e).__name__}: {e}")
+    enhance_file(path, make_chat(cfg), vocab.ai_glossary(cfg), with_summary=cfg.ai_summary)
 
 
 def run_once(cfg=None) -> int:
     """Обрабатывает всё готовое. Возвращает число успешных."""
     cfg = cfg or load_config()
     prune_audio_archive(cfg)
+    enhance = partial(_enhance_quietly, cfg=cfg)
+    finish_completed(cfg, enhance)
     done = 0
     for s in sessions_to_work(cfg.always_on.pending_dir):
-        out = process_session(s, cfg)
-        if out is not None:
-            done += 1
-            _enhance_quietly(out, cfg)
+        try:
+            if process_session(s, cfg, scheduled=True) is not None:
+                done += 1
+        except Exception:
+            log.exception("не удалось обработать запись %s", s.dir.name)
+    if done:
+        finish_completed(cfg, enhance)
     return done
 
 

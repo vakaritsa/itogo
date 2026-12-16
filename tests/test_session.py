@@ -55,11 +55,13 @@ def test_recover_orphan_keeps_long_recording(tmp_path):
     assert meta["duration_sec"] == 40.0
 
 
-def test_recover_orphan_drops_scrap(tmp_path):
+def test_recover_orphan_preserves_ambiguous_scrap(tmp_path):
     s = Session.create(tmp_path, started=datetime(2026, 7, 22, 14, 32))
     _write_wav(s.sys_wav, 2)
-    recover_orphans(tmp_path, min_segment_sec=20)
+    original = s.sys_wav.read_bytes()
+    assert recover_orphans(tmp_path, min_segment_sec=20) == []
     assert not s.dir.exists()
+    assert (tmp_path / "_recovery" / s.dir.name / "sys.wav").read_bytes() == original
 
 
 def test_recover_leaves_ready_sessions_alone(tmp_path):

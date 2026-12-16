@@ -1,5 +1,5 @@
 ﻿# Собирает dist\ItogoSetup.exe — установщик для других людей.
-# Внутрь попадают только файлы из git: ключи, голоса и записи владельца не уедут.
+# Личные настройки и записи в сборку не входят.
 #   pwsh -File tools\installer\build.ps1 [-Work D:\itogo-build]
 param([string]$Work = (Join-Path $env:TEMP 'itogo-build'))
 $ErrorActionPreference = 'Stop'
@@ -30,8 +30,10 @@ try {
     Invoke-Checked { uv export --frozen --no-dev --no-emit-project --quiet -o $req }
     Invoke-Checked { uv pip install --quiet --python (Join-Path $py 'python.exe') --target $site --require-hashes -r $req }
     Invoke-Checked { uv pip install --quiet --python (Join-Path $py 'python.exe') --target (Join-Path $Work 'ff') --no-deps 'imageio-ffmpeg==0.6.0' }
-    # 3. сама программа — только то, что в git
-    foreach ($f in (git -c core.quotepath=off ls-files transcriber) + 'tools/launcher/app.ico') {
+    # 3. Только отслеживаемые исходники приложения.
+    $sources = @(git -c core.quotepath=off ls-files transcriber)
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать список исходников' }
+    foreach ($f in $sources + 'tools/launcher/app.ico') {
         $dst = Join-Path $app $f
         New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
         Copy-Item (Join-Path $root $f) $dst

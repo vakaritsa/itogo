@@ -43,6 +43,7 @@ class LiveSource:
         self._chunk_mic = self._chunk_for(self.mic_dev) if self.mic_dev else 0
         self._sys = self._open(self.sys_dev)
         self._mic = self._open(self.mic_dev) if self.mic_dev else None
+        self.mic_frame_received = False
         self._next_frame_at = time.monotonic()
         if self._ids is not None:
             threading.Thread(target=self._watch, args=(watch_every,), daemon=True,
@@ -101,7 +102,7 @@ class LiveSource:
             got_mic = self._read_one(self._mic, self.mic_dev, self._chunk_mic)
             if got_mic is None:
                 return None
-            mic_frame, _ = got_mic
+            mic_frame, self.mic_frame_received = got_mic
         else:
             mic_frame = SILENT_FRAME
 

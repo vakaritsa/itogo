@@ -74,11 +74,18 @@ class SegmentCutter:
     def flush(self) -> list[Event]:
         """Закрыть открытый сегмент при остановке программы."""
         if not self._open:
+            self.reset()
             return []
         kind = "close" if self._voiced_sec >= self.min_segment_sec else "discard"
         ev = Event(kind=kind, duration_sec=self._segment_sec)
-        self._open = False
+        self.reset()
         return [ev]
+
+    def reset(self) -> None:
+        """Начать слушать заново после принудительного закрытия записи."""
+        self._open = False
+        self._silence_run = self._voiced_sec = self._segment_sec = 0.0
+        self._pad.clear()
 
 
 def make_vad(aggressiveness: int = 2):

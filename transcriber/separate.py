@@ -139,18 +139,18 @@ def snap(turns: list[SpeakerTurn], words: list) -> list[SpeakerTurn]:
     return turns
 
 
-def _analyze(wav: Path, turns: list[SpeakerTurn]) -> list[SpeakerTurn]:
+def _analyze(wav: Path, turns: list[SpeakerTurn],
+             checkpoint: Path | None = None) -> list[SpeakerTurn]:
     import numpy as np
     import torch
-    from pyannote.audio import Inference, Model
     from scipy.cluster.hierarchy import fcluster, linkage
 
-    from .voices import MODEL
+    from .voices import voice_inference
 
     wins = windows(turns)
     if len(wins) > MAX_WINDOWS:
         wins = windows(turns, HOP * len(wins) / MAX_WINDOWS)
-    infer = Inference(Model.from_pretrained(MODEL), window="whole")
+    infer = voice_inference(checkpoint)
     vectors, kept = [], []
     with wave.open(str(wav), "rb") as f:
         rate = f.getframerate()
@@ -175,22 +175,26 @@ def _analyze(wav: Path, turns: list[SpeakerTurn]) -> list[SpeakerTurn]:
     return relabel(turns, wins, groups)
 
 
-def refine(wav: Path, turns: list[SpeakerTurn], segments: list, tmp: Path) -> list[SpeakerTurn]:
+def refine(wav: Path, turns: list[SpeakerTurn], segments: list, tmp: Path, *,
+           cfg=None) -> list[SpeakerTurn]:
     """Проверить спикеров. При любом сбое остаётся то, что прислало облако."""
     if not turns:
         return turns
+    from .voices import voice_checkpoint
+
     job = Path(tmp) / "turns.json"
     job.write_text(json.dumps([[t.start, t.end, t.speaker] for t in turns]), encoding="utf-8")
     exe = Path(sys.executable).with_name("python.exe")
     try:
+        checkpoint = voice_checkpoint(cfg)
         r = subprocess.run([str(exe if exe.exists() else sys.executable), "-m",
-                            "transcriber.separate", str(wav), str(job)],
+                            "transcriber.separate", str(wav), str(job), str(checkpoint)],
                            cwd=ROOT, capture_output=True, timeout=1800,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode:
             raise RuntimeError(r.stderr.decode("utf-8", "replace")[-300:])
         new = [SpeakerTurn(*t) for t in json.loads(job.read_text(encoding="utf-8"))]
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
         log.warning("спикеры не проверены по голосу: %s", e)
         return turns
     was, now = len({t.speaker for t in turns}), len({t.speaker for t in new})
@@ -201,5 +205,6 @@ def refine(wav: Path, turns: list[SpeakerTurn], segments: list, tmp: Path) -> li
 if __name__ == "__main__":
     _job = Path(sys.argv[2])
     _turns = [SpeakerTurn(*t) for t in json.loads(_job.read_text(encoding="utf-8"))]
+    _checkpoint = Path(sys.argv[3]) if len(sys.argv) > 3 else None
     _job.write_text(json.dumps([[t.start, t.end, t.speaker]
-                                for t in _analyze(Path(sys.argv[1]), _turns)]), encoding="utf-8")
+                                for t in _analyze(Path(sys.argv[1]), _turns, _checkpoint)]), encoding="utf-8")

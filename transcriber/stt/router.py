@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from pathlib import Path
 
 from .. import vocab
 from ..diarize import SpeakerTurn
+from ..privacy import CloudBlocked, enabled, require_cloud
 from ..transcribe import Segment
 from .groq_client import GroqRateLimited, GroqUnavailable, transcribe_file
 
@@ -17,52 +19,54 @@ log = logging.getLogger("stt")
 
 
 def _deepgram_first(cfg) -> bool:
-    return (not cfg.always_on.privacy_mode
+    return (not enabled(cfg)
             and getattr(cfg, "diarization_engine", "pyannote") == "deepgram"
             and bool(getattr(cfg, "deepgram_api_key", "")))
 
 
-def _local(path: Path, model: str) -> list[Segment]:
+def _local(path: Path, model: str, *, cfg) -> list[Segment]:
     from ..config import Config
     from ..transcribe import transcribe
 
-    cfg = Config(model_size=model)
-    return transcribe(path, cfg)
+    return transcribe(path, Config(model_size=model, always_on=cfg.always_on))
 
 
 def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
                         dg_fn=None) -> tuple[list[Segment], str]:
     """Возвращает (сегменты, какой движок отработал)."""
-    groq_fn = groq_fn or (lambda p, **kw: transcribe_file(p, **kw))
-    local_fn = local_fn or _local
+    check_cloud = partial(require_cloud, cfg)
+    groq_fn = groq_fn or partial(
+        transcribe_file, before_send=check_cloud, cloud_proxy=getattr(cfg, "cloud_proxy", ""))
+    local_fn = local_fn or partial(_local, cfg=cfg)
 
     got = transcribe_diarized(path, cfg, dg_fn=dg_fn)
     if got is not None:
         return got[0], "deepgram"
 
-    if cfg.always_on.privacy_mode or not cfg.groq_api_key:
+    net_error = None
+    if not enabled(cfg) and cfg.groq_api_key:
         try:
-            return local_fn(path, cfg.offline_model), "local"
-        except ImportError as e:
-            raise RuntimeError("Нечем распознать: добавьте ключ Deepgram или Groq "
-                               "в настройках") from e
+            prompt = vocab.stt_prompt(cfg)
+            check_cloud()
+            segs = groq_fn(path, api_key=cfg.groq_api_key, model=cfg.groq_model,
+                           language=cfg.language, prompt=prompt)
+            return segs, "groq"
+        except CloudBlocked:
+            pass
+        except GroqUnavailable as e:
+            if not enabled(cfg) and (isinstance(e, GroqRateLimited) or not cfg.offline_fallback):
+                raise
+            net_error = e
 
     try:
-        segs = groq_fn(path, api_key=cfg.groq_api_key, model=cfg.groq_model,
-                       language=cfg.language,
-                       prompt=vocab.stt_prompt(cfg))
-        return segs, "groq"
-    except GroqRateLimited:
-        raise                      # лимит — отложить, а не считать слабой моделью
-    except GroqUnavailable as net_err:
-        if not cfg.offline_fallback:
-            raise
-        try:
-            return local_fn(path, cfg.offline_model), "local"
-        except ImportError:
-            # локальная модель не установлена (uv sync без --extra local):
-            # честнее отложить сессию до появления связи
-            raise net_err
+        return local_fn(path, cfg.offline_model), "local"
+    except ImportError as e:
+        if enabled(cfg):
+            raise RuntimeError("Для приватного режима установите локальную модель") from e
+        if net_error is not None:
+            raise net_error from e
+        raise RuntimeError("Нечем распознать: добавьте ключ Deepgram или Groq "
+                           "в настройках") from e
 
 
 def transcribe_diarized(path: Path, cfg, dg_fn=None
@@ -75,12 +79,20 @@ def transcribe_diarized(path: Path, cfg, dg_fn=None
     if not _deepgram_first(cfg):
         return None
     from .deepgram_client import DeepgramError, DeepgramUnavailable
+    check_cloud = partial(require_cloud, cfg)
     if dg_fn is None:
-        from .deepgram_client import transcribe_file as dg_fn
+        from .deepgram_client import transcribe_file as deepgram_file
+
+        dg_fn = partial(
+            deepgram_file, before_send=check_cloud, cloud_proxy=getattr(cfg, "cloud_proxy", ""))
     try:
+        keyterms = vocab.keyterms(cfg)
+        check_cloud()
         segs, turns = dg_fn(path, api_key=cfg.deepgram_api_key,
                             model=cfg.deepgram_model, language=cfg.language,
-                            keyterms=vocab.keyterms(cfg))
+                            keyterms=keyterms)
+    except CloudBlocked:
+        return None
     except (DeepgramUnavailable, DeepgramError) as e:
         log.warning("Deepgram не сработал, перехожу к следующему: %s", e)
         return None

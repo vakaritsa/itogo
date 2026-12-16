@@ -10,6 +10,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from .atomic import lock_for, write_text
 from .config import ROOT
 from .journal import clean_title, list_entries, rename_file, set_title
 from .voices import is_unnamed
@@ -31,7 +32,7 @@ def _read(store: Path) -> dict:
 
 
 def _write(store: Path, data: dict) -> None:
-    Path(store).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_text(store, json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def people(entry: dict) -> set[str]:
@@ -59,10 +60,20 @@ def _alike(a: dict, b: dict) -> bool:
 
 def matching(entry: dict, store: Path = None) -> dict | None:
     """Названная серия, к которой относится встреча."""
+    return match_group(entry, groups(store))
+
+
+def groups(store: Path = None) -> list[dict]:
+    return _read(store or STORE).get("named", [])
+
+
+def match_group(entry: dict, groups: list[dict]) -> dict | None:
     t = _when(entry)
     if t is None:
         return None
-    for s in _read(store or STORE).get("named", []):
+    for s in groups:
+        if "project" in s and s["project"] != entry.get("project", ""):
+            continue
         core = set(s["people"])
         if (abs(_minutes(t) - s["minute"]) <= NEAR_MIN and core
                 and len(people(entry) & core) >= SAME_PEOPLE * len(core)):
@@ -84,9 +95,12 @@ def suggest(entry: dict, entries: list[dict], store: Path = None) -> dict | None
     if t is None or matching(entry, store) or not people(entry):
         return None
     same = [e for e in entries if _alike(entry, e) and _when(e)
+            and e.get("project", "") == entry.get("project", "")
             and abs((t - _when(e)).days) <= LOOK_BACK_DAYS]
     days = sorted({_when(e).date(): _when(e) for e in same + [entry]}.values())
     key = f"{_minutes(t) // NEAR_MIN}:{','.join(sorted(people(entry)))}"
+    if entry.get("project"):
+        key += ":" + entry["project"]
     if len(days) < MIN_DAYS or key in data.get("ignored", []):
         return None
     minute = round(sum(map(_minutes, days)) / len(days))
@@ -106,12 +120,14 @@ def name(entry: dict, entries: list[dict], title: str, root: Path,
     if not s or not title:
         return []
     data = _read(store)
-    data.setdefault("named", []).append({"name": title, "minute": s["minute"],
-                                        "people": s["people"]})
+    group = {"name": title, "minute": s["minute"], "people": s["people"],
+             "project": entry.get("project", "")}
+    data.setdefault("named", []).append(group)
     _write(store, data)
     moved = []
     for e in entries:
-        if matching(e, store) and e.get("title") != title:
+        if (e.get("project", "") == group["project"] and e.get("title") != title
+                and match_group(e, data["named"]) == group):
             moved.append(apply(Path(root) / e["rel"], title))
     return moved
 
@@ -127,12 +143,15 @@ def apply(path: Path, title: str) -> str:
     """Название серии встрече; её собственная тема остаётся подзаголовком."""
     from .journal import parse_frontmatter
 
-    md = Path(path).read_text(encoding="utf-8")
-    topic = parse_frontmatter(md).get("title", "")
-    if topic and topic != title:
-        md = md.replace("\n---", f'\ntopic: "{clean_title(topic)}"\n---', 1)
-    Path(path).write_text(set_title(md, title), encoding="utf-8")
-    new = rename_file(Path(path))
+    path = Path(path)
+    with lock_for(path):
+        md = path.read_text(encoding="utf-8")
+        fields = parse_frontmatter(md)
+        topic = fields.get("title", "")
+        if "topic" not in fields and topic and topic != title:
+            md = md.replace("\n---", f'\ntopic: "{clean_title(topic)}"\n---', 1)
+        write_text(path, set_title(md, title))
+        new = rename_file(path)
     return f"{new.parent.name}/{new.name}"
 
 

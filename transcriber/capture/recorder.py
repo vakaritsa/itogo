@@ -6,23 +6,23 @@
 """
 from __future__ import annotations
 
+import math
+import shutil
 import threading
 import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from .session import Session
-import math
-
+from .session import MANUAL_MIN_SEC, Session
 from .vad import NOISE_FLOOR, SegmentCutter, frame_rms, is_speech, make_vad
 from .writer import TrackWriter
 
 FRAME_MS = 30
 PAD_MS = 300
-# Ручную запись человек начал сам, поэтому сохраняем почти всё — кроме
-# случайного нажатия «Запись» и тут же «Стоп».
-MANUAL_MIN_SEC = 2.0
+AUDIO_STALL_SEC = 3.0
+DISK_CHECK_SEC = 15.0
+DISK_WARNING_MIB = 100
 
 KINDS = ("meeting", "mic")   # встреча: микрофон + звук компьютера; mic: только микрофон
 
@@ -65,7 +65,11 @@ class Recorder:
         # когда последний раз звучала речь на дорожке — для автозаписи созвона
         self._heard = {"mic": None, "sys": None}
         self._lock = threading.RLock()
+        self._dictation: bytearray | None = None
         self.device_error: str | None = None   # звук пропал, идёт переподключение
+        self._last_frame_at = self._last_mic_frame_at = time.monotonic()
+        self._disk_check_at = float("-inf")
+        self._low_disk_space = False
         # уровни для индикатора: пик с плавным спадом, в единицах RMS
         self._level_mic = 0.0
         self._level_sys = 0.0
@@ -73,6 +77,23 @@ class Recorder:
         self._pad_pairs: deque = deque(maxlen=max(1, PAD_MS // FRAME_MS))
 
     # --- управление ---
+    def start_dictation(self) -> bool:
+        """Отдельный микрофонный буфер, вне журнала и очереди встреч."""
+        with self._lock:
+            if (self._session is not None or self._paused or self._dictation is not None
+                    or self.device_error or getattr(self.source, "mic_dev", True) is None):
+                return False
+            self.cutter.reset()
+            self._pad_pairs.clear()
+            self._heard = {"mic": None, "sys": None}
+            self._dictation = bytearray()
+            return True
+
+    def take_dictation(self) -> bytes:
+        with self._lock:
+            data, self._dictation = self._dictation, None
+            return bytes(data or b"")
+
     def pause(self) -> None:
         """Приостановить запись.
 
@@ -81,6 +102,7 @@ class Recorder:
         закрывается и сохраняется — уже записанное не выбрасывается.
         """
         with self._lock:
+            self._dictation = None
             self._paused = True
             if self._manual_kind is None:
                 self._finish_open_segment()
@@ -88,9 +110,19 @@ class Recorder:
 
     def resume(self) -> None:
         with self._lock:
+            if self._paused:
+                self._last_frame_at = self._last_mic_frame_at = time.monotonic()
             self._paused = False
             self._manual_silence = self._quiet_since_ask = 0.0
             self.state = "recording" if self._session is not None else "idle"
+
+    def set_auto(self, enabled: bool) -> None:
+        """Переключить запись по речи, завершив уже начатый автосегмент."""
+        with self._lock:
+            was_enabled = self.auto
+            self.auto = enabled
+            if was_enabled and not enabled and self._manual_kind is None:
+                self._finish_open_segment()
 
     def keep_recording(self) -> None:
         """Ответ «Продолжить» на вопрос о тишине: спросить снова не скоро."""
@@ -115,13 +147,15 @@ class Recorder:
         if kind not in KINDS:
             raise ValueError(f"неизвестный вид записи: {kind}")
         with self._lock:
+            if self._dictation is not None:
+                return False
             if self._session is not None:
                 if self._manual_kind is not None:
                     return False
                 # шла автозапись по речи — сохраняем её и начинаем ручную
                 self._finish_open_segment()
             self._paused = False
-            self._open(source_app=source_app, kind=kind)
+            self._open(source_app=source_app, kind=kind, capture_mode="manual")
             self._manual_kind = kind
             self._manual_silence = self._quiet_since_ask = 0.0
             return True
@@ -147,9 +181,10 @@ class Recorder:
                     meta = self._session.read_meta()
                     source_app = meta.get("source_app")
                     started = meta.get("started")
-                except OSError:
+                except (ValueError, OSError):
                     pass
-            return {
+            active = self._session is not None and not self._paused
+            snapshot = {
                 "state": self.state,
                 "session": session_name,
                 "started": started,
@@ -163,10 +198,43 @@ class Recorder:
                 "manual": self._manual_kind is not None,
                 "auto": self.auto,
                 "device_error": self.device_error,
+                "audio_warning": self._audio_warning(),
                 "level_mic": _norm_level(self._level_mic),
                 "level_sys": _norm_level(self._level_sys),
                 "heard": self.heard_ago(),
             }
+        if active and snapshot["audio_warning"] is None:
+            snapshot["audio_warning"] = self._disk_warning()
+        return snapshot
+
+    def _disk_warning(self) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            due = now >= self._disk_check_at
+            if due:
+                self._disk_check_at = now + DISK_CHECK_SEC
+        if due:
+            try:
+                free = shutil.disk_usage(self.pending_dir).free
+            except OSError:
+                pass
+            else:
+                self._low_disk_space = free < DISK_WARNING_MIB * 1024 ** 2
+        if self._low_disk_space:
+            return f"На диске осталось меньше {DISK_WARNING_MIB} МиБ"
+        return None
+
+    def _audio_warning(self) -> str | None:
+        if self._session is None or self._paused:
+            return None
+        if self.device_error:
+            return self.device_error
+        now = time.monotonic()
+        if now - self._last_frame_at >= AUDIO_STALL_SEC:
+            return "Звук не поступает"
+        if now - self._last_mic_frame_at >= AUDIO_STALL_SEC:
+            return "Звук с микрофона не поступает"
+        return None
 
     def heard_ago(self, now: float | None = None) -> dict:
         """Сколько секунд назад звучала речь в микрофоне и в звуке компьютера."""
@@ -178,6 +246,7 @@ class Recorder:
         """Остановка программы. Открытая запись дописывается на диск."""
         with self._lock:
             self._finish_open_segment()
+            self._paused = False
             self.state = "idle"
 
     def _ask_due(self) -> bool:
@@ -187,8 +256,8 @@ class Recorder:
 
     def _finish_open_segment(self) -> None:
         """Закрыть текущую запись, сохранив её, если она не случайный обрывок."""
-        if self._session is None:
-            return
+        self.cutter.reset()
+        self._pad_pairs.clear()
         threshold = (MANUAL_MIN_SEC if self._manual_kind is not None
                      else self.cutter.min_segment_sec)
         self._close_segment(keep=self._elapsed >= threshold)
@@ -202,10 +271,12 @@ class Recorder:
         продолжается на новом устройстве. None от reopen — пора заканчивать.
         """
         try:
-            while True:
+            while stop is None or not stop.is_set():
                 pair = self.source.read()
+                if stop is not None and stop.is_set():
+                    break
                 if pair is None:
-                    if reopen is None or (stop is not None and stop.is_set()):
+                    if reopen is None:
                         break
                     self.device_error = "звук пропал — переподключаю устройства"
                     try:
@@ -218,14 +289,13 @@ class Recorder:
                     self.source = new
                     self.device_error = None
                     continue
-                if self._paused:
-                    continue
                 self._handle(*pair)
             with self._lock:
                 if self._manual_kind is not None:
                     self._finish_open_segment()
                 for ev in self.cutter.flush():
                     self._apply(ev)
+                self._pad_pairs.clear()
         finally:
             self.source.close()
 
@@ -235,10 +305,19 @@ class Recorder:
 
     def _handle(self, mic_frame: bytes, sys_frame: bytes) -> None:
         with self._lock:
+            if self._paused:
+                return
+            now = time.monotonic()
+            self._last_frame_at = now
+            if getattr(self.source, "mic_frame_received", True):
+                self._last_mic_frame_at = now
+            if self._dictation is not None:
+                if len(self._dictation) < 120 * 32000:
+                    self._dictation.extend(mic_frame)
+                return
             self._level_mic = max(frame_rms(mic_frame), self._level_mic * 0.85)
             self._level_sys = max(frame_rms(sys_frame), self._level_sys * 0.85)
             if self._session is None:          # пока не пишем — просто слушаем
-                now = time.monotonic()
                 if is_speech(self.vad, mic_frame, 16000, self.noise_floor):
                     self._heard["mic"] = now
                 if is_speech(self.vad, sys_frame, 16000, self.noise_floor):
@@ -282,38 +361,46 @@ class Recorder:
             self._sys.write(sys_frame)
         self._elapsed += FRAME_MS / 1000.0
 
-    def _open(self, source_app: str | None, kind: str) -> None:
+    def _open(self, source_app: str | None, kind: str, capture_mode: str) -> None:
         self._session = Session.create(self.pending_dir, datetime.now(),
-                                       source_app, kind=kind)
+                                       source_app, kind=kind, capture_mode=capture_mode)
         self._mic = TrackWriter(self._session.mic_wav)
         self._sys = TrackWriter(self._session.sys_wav) if kind != "mic" else None
         self._elapsed = 0.0
+        self._last_frame_at = self._last_mic_frame_at = time.monotonic()
         self.state = "recording"
 
     def _apply(self, ev) -> None:
         if ev.kind == "open":
-            app = self.source_app_fn() if self.source_app_fn else None
-            self._open(source_app=app, kind="meeting")
+            try:
+                app = self.source_app_fn() if self.source_app_fn else None
+                self._open(source_app=app, kind="meeting", capture_mode="auto")
+            except Exception:
+                self.cutter.reset()
+                self._pad_pairs.clear()
+                raise
         elif ev.kind in ("close", "discard"):
             self._close_segment(keep=ev.kind == "close")
 
     def _close_segment(self, keep: bool) -> None:
         if self._session is None:
             return
-        self._mic.close()
-        if self._sys is not None:
-            self._sys.close()
-        if keep:
-            self._session.finish(duration_sec=self._elapsed)
-        else:
-            self._session.discard()
+        session, elapsed = self._session, self._elapsed
+        mic, sys = self._mic, self._sys
         self._session = None
         self._mic = self._sys = None
         self._elapsed = 0.0
         if self._manual_kind is not None:
             self._manual_kind = None
             self._paused = False           # пауза была внутри этой записи
-            # нарезчик мог успеть открыть свой сегмент — сбрасываем его
-            self.cutter.flush()
         if self.state in ("recording", "paused"):
             self.state = "paused" if self._paused else "idle"
+        try:
+            mic.close()
+        finally:
+            if sys is not None:
+                sys.close()
+        if keep:
+            session.finish(duration_sec=elapsed)
+        else:
+            session.discard()

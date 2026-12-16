@@ -12,7 +12,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from ..cloud import open_cloud
 from ..diarize import SpeakerTurn
+from ..quota import observe
 from ..transcribe import Segment, Word
 
 BASE_URL = "https://api.deepgram.com/v1/listen"
@@ -100,7 +102,8 @@ def parse_response(raw: dict) -> tuple[list[Segment], list[SpeakerTurn]]:
 
 
 def transcribe_file(path: Path, api_key: str, model: str, language: str,
-                    keyterms: list[str] | None = None, retries: int = 3
+                    keyterms: list[str] | None = None, retries: int = 3, *,
+                    before_send=None, cloud_proxy: str = ""
                     ) -> tuple[list[Segment], list[SpeakerTurn]]:
     """Отправляет готовый файл. Кидает DeepgramUnavailable при сбое сети."""
     path = Path(path)
@@ -116,9 +119,13 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
     for attempt in range(retries):
         req = urllib.request.Request(url, data=audio, method="POST", headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=600) as r:
+            if before_send is not None:
+                before_send()
+            with open_cloud(req, timeout=600, cloud_proxy=cloud_proxy) as r:
+                observe("deepgram", "stt", model, api_key, getattr(r, "headers", None))
                 return parse_response(json.loads(r.read().decode("utf-8")))
         except urllib.error.HTTPError as e:
+            observe("deepgram", "stt", model, api_key, e.headers)
             detail = e.read().decode("utf-8", "replace")[:300]
             if e.code in (429, 500, 502, 503, 504):
                 last = DeepgramUnavailable(f"HTTP {e.code}: {detail}")

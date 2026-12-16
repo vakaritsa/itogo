@@ -38,6 +38,7 @@ def collect(md: str, parts) -> dict:
     fm = parse_frontmatter(md)
     body = md.split("\n---", 1)[1] if md.startswith("---") else md
     found: dict[str, list[str]] = {p: [] for p in PARTS}
+    task_done = []
     section, in_turns = None, False
     for line in body.splitlines():
         turn = _TURN.match(line)
@@ -52,12 +53,15 @@ def collect(md: str, parts) -> dict:
         elif line.startswith("- ") and section in found:
             item = re.sub(r"^- (\[[ x]\] )?", "", line).replace("**", "")
             found[section].append(item)
+            if section == "Задачи":
+                task_done.append(line.startswith("- [x] "))
     title = fm.get("title") or "Разговор"
     info = [fm.get("source_app", ""), _date(fm.get("date", "")),
             _duration(fm.get("duration", ""))]
     people = fm.get("participants") or speakers(md)
     return {"title": title, "info": ", ".join(x for x in info if x),
             "people": ", ".join(people),
+            "task_done": task_done,
             "sections": [(p, [x.strip() for x in found[p]])
                          for p in PARTS if p in parts and found[p]]}
 
@@ -105,8 +109,12 @@ def write_docx(md: str, parts, dst: Path) -> Path:
         body.append(_p(f"Участники: {d['people']}", size=20, color="5A6B70"))
     for name, items in d["sections"]:
         body.append(_p(name, size=26, bold=True, before=320))
-        mark = {"Задачи": "☐ ", "Разговор": ""}.get(name, "• ")
-        body += [_p(mark + x, indent=bool(mark)) for x in items]
+        if name == "Задачи":
+            body += [_p(("☑ " if done else "☐ ") + item, indent=True)
+                     for item, done in zip(items, d["task_done"])]
+        else:
+            mark = "" if name == "Разговор" else "• "
+            body += [_p(mark + x, indent=bool(mark)) for x in items]
     ns = "http://schemas.openxmlformats.org"
     document = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 f'<w:document xmlns:w="{ns}/wordprocessingml/2006/main"><w:body>'

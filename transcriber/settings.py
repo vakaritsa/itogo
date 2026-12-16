@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from . import keys, voices, winshell
+from .cloud import validate_proxy
 from .config import save_config
 
 # имя → (где лежит, тип, проверка)
 FIELDS = {
+    "cloud_proxy": ("root", str, None),
     "auto_record": ("always_on", bool, None),
     "detect_meetings": ("always_on", bool, None),
     "auto_record_calls": ("always_on", bool, None),
@@ -14,6 +16,8 @@ FIELDS = {
     "manual_silence_stop_min": ("always_on", int, range(1, 241)),
     "silence_ask_min": ("always_on", int, range(0, 241)),
     "diarization_engine": ("root", str, ("deepgram", "pyannote")),
+    "dictation_cleanup": ("root", bool, None),
+    "dictation_auto_insert": ("root", bool, None),
     "ai_enabled": ("root", bool, None),
     "ai_summary": ("root", bool, None),
     "voice_names": ("root", bool, None),
@@ -55,7 +59,11 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
     """Проверить, применить к работающему приложению и сохранить в config.json."""
     save_fn = save_fn or save_config
     set_autostart_fn = set_autostart_fn or winshell.set_autostart
-    ao = state.cfg.always_on
+    if "cloud_proxy" in changes:
+        try:
+            changes = {**changes, "cloud_proxy": validate_proxy(changes["cloud_proxy"])}
+        except ValueError as exc:
+            raise SettingsError(str(exc)) from exc
     for name, value in changes.items():
         if name == "autostart":
             continue
@@ -76,10 +84,12 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
         if name == "autostart":
             continue
         setattr(_target(state, name), name, value)
+    if changes.get("privacy_mode") and getattr(state, "dictation", None):
+        state.dictation.protect()
     rec = state.recorder
     if rec is not None:
         if "auto_record" in changes:
-            rec.auto = changes["auto_record"]
+            rec.set_auto(changes["auto_record"])
         if "manual_silence_stop_min" in changes:
             rec.manual_silence_stop_sec = changes["manual_silence_stop_min"] * 60
         if "silence_ask_min" in changes:

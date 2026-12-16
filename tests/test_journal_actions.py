@@ -100,6 +100,9 @@ class Rec:
     auto = False
     manual_silence_stop_sec = 600
 
+    def set_auto(self, enabled):
+        self.auto = enabled
+
     def status(self):
         return {"state": "idle", "session": None, "elapsed": 0.0,
                 "source_app": None, "started": None, "paused": False}

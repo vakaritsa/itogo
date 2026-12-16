@@ -35,6 +35,8 @@
   .dot { position:fixed; right:0; bottom:0; width:36px; height:36px; display:grid; place-items:center; opacity:0;
     pointer-events:none; transition:opacity .16s; }
   .dot .mark { height:19px; }
+  body[data-audio-warning] .dot .mark { display:none; }
+  body[data-audio-warning] .dot::after { content:"!"; color:var(--warn); font-weight:700; font-size:20px; }
   body[data-view="dot"] .dot { opacity:1; transition-delay:.1s; }
   .mark { overflow:visible; flex:none; }
   .mark rect { transition:translate .5s var(--ease), fill .3s; }
@@ -59,6 +61,7 @@
   #sub { font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; }
   body[data-s="recording"] #sub { color:var(--live); font-size:14px; }
   body[data-s="fault"] #label { color:var(--warn); cursor:pointer; }
+  body[data-audio-warning] #label { color:var(--warn); }
   .meters { display:none; gap:3px; align-items:flex-end; height:24px; flex:none; margin-left:auto; padding-right:6px; }
   body[data-s="recording"] .meters { display:flex; }
   .meter { width:5px; height:100%; background:var(--hover); position:relative; }
@@ -76,6 +79,9 @@
   .icon svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
   .close { border-color:transparent; background:transparent; color:var(--dim); width:28px; }
   @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+  body[data-dictation] .bar button, body[data-dictation] .bar .meters { display:none; }
+  body[data-dictation] .text { flex:1; }
+  body[data-dictation] #sub { font-size:12px; }
 </style>
 </head>
 <body data-s="idle" data-view="dot">
@@ -88,7 +94,7 @@
   <div class="bar">
     <div class="grip pywebview-drag-region" title="Перетащить">
       {% include "_mark.html" %}
-      <span class="text"><span id="label">Готов</span><span id="sub"></span></span>
+      <span class="text"><span id="label" role="status">Готов</span><span id="sub"></span></span>
       <span class="meters" aria-hidden="true">
         <span class="meter" id="m-mic" title="Вы"><i></i></span>
         <span class="meter sys" id="m-sys" title="Собеседники"><i></i></span>
@@ -142,18 +148,21 @@
     const waiting = intake.filter(i => i.state === 'waiting');
     const working = intake.filter(i => i.state === 'ready' || i.state === 'processing').length;
 
+    const active = r.state === 'recording', paused = r.state === 'paused' && r.session;
+    const warning = active ? r.audio_warning || r.device_error : '';
+    const source = r.source_app || KIND[r.kind] || 'Запись';
     let label = 'Готов', sub = '';
     mode = 'idle';
-    if (r.device_error) {
-      mode = 'fault'; label = 'Нет звука'; sub = r.device_error;
-    } else if (r.state === 'recording') {
+    if (active) {
       mode = 'recording';
-      label = r.source_app || KIND[r.kind] || 'Запись';
+      label = warning || source;
       sub = clock(r.elapsed || 0);
-    } else if (r.state === 'paused' && r.session) {
+    } else if (paused) {
       mode = 'paused';
       label = 'Пауза · ' + (r.source_app || KIND[r.kind] || 'запись');
       sub = clock(r.elapsed || 0);
+    } else if (r.device_error) {
+      mode = 'fault'; label = 'Нет звука'; sub = r.device_error;
     } else if (failed) {
       mode = 'fault'; label = 'Сбой обработки'; sub = 'Открыть журнал';
     } else if (working) {
@@ -167,8 +176,18 @@
     } else if (s.meeting && s.meeting.app) {
       sub = 'идёт ' + s.meeting.app;
     }
+    const dict = s.dictation || {};
+    const listening = dict.phase === 'listen', dictating = listening || dict.phase === 'work';
+    document.body.toggleAttribute('data-dictation', dictating);
+    if (dictating) {
+      mode = listening ? 'recording' : 'work';
+      label = listening ? 'Диктовка · ' + clock(dict.elapsed) : 'Распознаю диктовку…';
+      sub = listening ? 'Ctrl+Alt+F9 — готово · Ctrl+Alt+F10 — отмена' : 'Ctrl+Alt+F10 — отменить';
+    }
     document.body.dataset.s = mode;
-    $('label').textContent = label;
+    document.body.toggleAttribute('data-audio-warning', !!warning);
+    if ($('label').textContent !== label) $('label').textContent = label;
+    $('label').title = warning || '';
     $('sub').textContent = sub;
     $('sub').hidden = !sub;
 
@@ -176,6 +195,11 @@
     $('m-sys').querySelector('i').style.height = Math.round((r.level_sys || 0) * 100) + '%';
     $('m-sys').hidden = r.kind === 'mic';
 
+    if (dictating) {
+      $('prompt').classList.remove('on');
+      document.body.removeAttribute('data-ask');
+      return;
+    }
     const quiet = r.ask_stop && r.state === 'recording';
     const prompt = !quiet && s.meeting && s.meeting.prompt;
     const done = !quiet && !prompt && r.state !== 'recording' && !(r.state === 'paused' && r.session) && s.done;

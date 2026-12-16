@@ -8,6 +8,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from ..cloud import open_cloud
+from ..quota import observe
 from ..transcribe import Segment, Word
 
 URL = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -122,7 +124,8 @@ def parse_response(raw: dict) -> list[Segment]:
 
 def transcribe_file(path: Path, api_key: str, model: str, language: str,
                     prompt: str = "", retries: int = 3,
-                    opener=urllib.request.urlopen, sleep=time.sleep) -> list[Segment]:
+                    opener=None, sleep=time.sleep, *,
+                    before_send=None, cloud_proxy: str = "") -> list[Segment]:
     """Отправляет готовый (уже сжатый) файл. Кидает GroqUnavailable при сети."""
     path = Path(path)
     audio = path.read_bytes()
@@ -145,9 +148,15 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
         for k, v in headers.items():
             req.add_header(k, v)
         try:
-            with opener(req, timeout=600) as r:
+            if before_send is not None:
+                before_send()
+            response = (open_cloud(req, timeout=600, cloud_proxy=cloud_proxy)
+                        if opener is None else opener(req, timeout=600))
+            with response as r:
+                observe("groq", "stt", model, api_key, getattr(r, "headers", None))
                 return parse_response(json.loads(r.read().decode("utf-8")))
         except urllib.error.HTTPError as e:
+            observe("groq", "stt", model, api_key, e.headers)
             detail = e.read().decode("utf-8", "replace")[:300]
             if e.code == 429:
                 wait = _retry_after(e.headers, detail)
@@ -161,7 +170,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
                 sleep(2 ** attempt)
                 continue
             raise GroqError(f"HTTP {e.code}: {detail}") from e
-        except urllib.error.URLError as e:
-            last = GroqUnavailable(f"нет связи: {e.reason}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = GroqUnavailable(f"нет связи: {getattr(e, 'reason', e)}")
             sleep(2 ** attempt)
     raise last or GroqUnavailable("Groq недоступен")
