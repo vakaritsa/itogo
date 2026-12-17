@@ -58,6 +58,8 @@ def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
                 raise
             net_error = e
 
+    from ..cancellation import check
+    check()
     try:
         return local_fn(path, cfg.offline_model), "local"
     except ImportError as e:

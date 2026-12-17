@@ -108,6 +108,7 @@ function renderStatus(s) {
   document.body.dataset.s = mode;
   $('rec').hidden = on; $('live').hidden = !on;
   if (on) {
+    $('skip-stt').dataset.session = r.session || '';
     $('live-what').textContent = (held ? 'Пауза: ' : 'Идёт запись: ') + (r.source_app || (r.kind === 'mic' ? 'микрофон' : 'встреча'));
     $('pause').textContent = held ? 'Продолжить' : 'Пауза';
     $('pause').dataset.act = held ? 'record/resume' : 'record/pause';
@@ -127,7 +128,9 @@ document.querySelectorAll('[data-kind]').forEach(b => b.onclick = async () => {
   } catch (e) { fail(e); }
 });
 $('pause').onclick = () => api($('pause').dataset.act || 'record/pause').then(tick, fail);
-$('stop').onclick = () => api('record/stop').then(() => { toast('Запись остановлена, расшифровываю'); tick(); }, fail);
+$('skip-stt').onclick = () => api('record/cancel', { name: $('skip-stt').dataset.session })
+  .then(() => { toast('Аудио оставлено в очереди без расшифровки'); tick(); }, fail);
+$('stop').onclick = () => api('record/stop').then(() => { toast('Запись в очереди. До отправки есть 15 секунд для отмены'); tick(); }, fail);
 $('folder').onclick = () => api('open_folder').catch(fail);
 $('import').onclick = () => $('import-file').click();
 $('import-file').onchange = async () => {
@@ -146,21 +149,28 @@ $('import-file').onchange = async () => {
 /* ---------- очередь ---------- */
 let lastQueue = '';
 function renderQueue(items) {
-  const key = JSON.stringify(items);
+  const delayed = i => i.state === 'ready' && Date.parse(i.retry_at) > Date.now();
+  const key = JSON.stringify([items, items.map(delayed)]);
   if (key === lastQueue) return;
   lastQueue = key;
-  const LABEL = { failed: 'Не получилось расшифровать', waiting: 'Отложено', processing: 'Расшифровываю' };
-  $('queue').innerHTML = items.length ? '<div class="day">В работе</div>' + items.map(i => {
+  const labels = { failed: 'Сбой расшифровки', waiting: 'Отложено', processing: 'Расшифровываю',
+    cancelled: 'Без расшифровки', cancelling: 'Завершаю отмену…' };
+  const button = (action, i, title) => `<button class="btn" data-${action}="${esc(i.name)}">${title}</button>`;
+  $('queue').innerHTML = items.length ? '<div class="day">Очередь</div>' + items.map(i => {
     const t = i.name.match(/_(\d\d)-(\d\d)/);
     const info = [i.source_app, t && `${t[1]}:${t[2]}`, clock(i.duration_sec || 0)].filter(Boolean).join(', ');
-    const stuck = i.state === 'failed' || i.state === 'waiting';
-    return `<div class="job ${i.state === 'failed' ? 'bad' : ''}"><b>${LABEL[i.state] || 'В очереди'}</b>${esc(info)}
-      ${stuck ? `<div>${esc(i.error || 'Неизвестная ошибка')}</div><div class="row">
-        <button class="btn" data-retry="${esc(i.name)}">Повторить</button>
-        <button class="btn" data-drop="${esc(i.name)}">Удалить</button></div>` : ''}</div>`;
+    const stuck = i.state === 'failed' || i.state === 'waiting', held = i.state === 'cancelled';
+    const note = held ? 'Аудио сохранено до ручного запуска или удаления.' :
+      delayed(i) ? 'Можно отменить до отправки.' : i.state === 'processing' ? 'Уже отправленное аудио может быть учтено в лимите.' : i.error;
+    return `<div class="job ${i.state === 'failed' ? 'bad' : ''}"><b>${labels[i.state] || 'В очереди'}</b>${esc(info)}
+      ${note ? `<div>${esc(note)}</div>` : ''}<div class="row">
+      ${!held && i.state !== 'cancelling' ? button('cancel', i, 'Отменить') : ''}
+      ${held || stuck ? button('retry', i, held ? 'Расшифровать' : 'Повторить') + button('drop', i, 'Удалить') : ''}</div></div>`;
   }).join('') : '';
+  $('queue').querySelectorAll('[data-cancel]').forEach(b => b.onclick = () =>
+    api('intake/cancel', { name: b.dataset.cancel }).then(() => { toast('Отмена принята. Новых отправок не будет'); tick(); }, fail));
   $('queue').querySelectorAll('[data-retry]').forEach(b => b.onclick = () =>
-    api('intake/retry', { name: b.dataset.retry }).then(tick, fail));
+    api('intake/retry', { name: b.dataset.retry }).then(r => { if (!r.ok) toast('Запись пока недоступна', true); tick(); }, fail));
   $('queue').querySelectorAll('[data-drop]').forEach(b => b.onclick = () => armed(b, 'Точно удалить?', () =>
     api('intake/delete', { name: b.dataset.drop }).then(() => { toast('Запись в Корзине'); tick(); }, fail)));
 }
@@ -598,6 +608,58 @@ $('sh-mail').onclick = () => copyText().then(() => shareDo('mail'))
   .then(() => shared('Текст скопирован, вставьте его в письмо через Ctrl+V'), fail);
 
 /* ---------- задачи и статистика ---------- */
+/* Лимиты из последнего ответа сервиса. Опрос идёт только к локальному API. */
+const quotaTime = seconds => new Date(seconds * 1000).toLocaleString('ru-RU', {
+  day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
+});
+function quotaLine(q) {
+  const expired = q.reset_at != null && q.reset_at * 1000 <= Date.now();
+  const when = q.reset_at == null ? '' : quotaTime(q.reset_at);
+  if (q.retry) return expired ? '' : `<div class="d">Повтор запроса ${when ? 'после ' + when : esc(q.value)}</div>`;
+  const pct = q.percent;
+  const amount = pct === null ? '' : pct > 0 && pct < 1 ? '&lt;1%' : Math.floor(pct) + '%';
+  const reset = expired ? 'Срок сброса прошёл. Ждём новый ответ.' : when ? 'Сброс ' + when : '';
+  return `<div class="meter-row${expired ? ' old' : ''}">
+    <div class="meter-top"><span>${esc(q.label)}</span><span>${esc(q.value)}${amount ? ' · <b>' + amount + '</b>' : ''}</span></div>
+    ${pct === null ? '' : `<div class="meter${pct <= 10 ? ' low' : pct <= 25 ? ' warn' : ''}" role="meter"
+      aria-label="Осталось · ${esc(q.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+      <div style="width:${pct}%"></div></div>`}
+    ${reset ? `<div class="d">${reset}</div>` : ''}</div>`;
+}
+function quotaHtml(data) {
+  if (!data.providers.length) return '';
+  const groups = data.providers.map(provider => {
+    const models = new Map();
+    for (const q of data.quotas.filter(q => q.provider === provider)) {
+      const title = (q.operation === 'stt' ? 'Распознавание' : 'Обработка текста') + ' · ' + q.model;
+      if (!models.has(title)) models.set(title, []);
+      models.get(title).push(q);
+    }
+    const parts = [...models].map(([title, rows]) => {
+      const lines = rows.map(quotaLine).join('');
+      return lines ? `<div class="meter-group"><div class="meter-top d"><span>${esc(title)}</span>
+        <span>На ${quotaTime(rows[0].observed_at)}</span></div>${lines}</div>` : '';
+    }).join('');
+    const groq = provider === 'groq';
+    return `<section class="provider"><b>${groq ? 'Groq' : 'Deepgram'}</b>
+      ${parts || `<p class="d">${groq ? 'Пока нет данных. Лимиты появятся после ответа модели с данными об остатке.' :
+        'Лимиты общие для проекта. Данных об остатке нет.'}</p>`}</section>`;
+  });
+  return '<h2>Остаток лимитов API</h2><p class="d">По последним ответам в этом сеансе. Лимит может быть общим для нескольких ключей.</p>' + groups.join('');
+}
+let nextQuotaUpdate = 0;
+async function refreshQuotas() {
+  const box = $('quota-box');
+  if (!box || Date.now() < nextQuotaUpdate) return;
+  nextQuotaUpdate = Date.now() + 5000;
+  try {
+    const data = await api('quotas', null, 'GET');
+    if (box !== $('quota-box')) return;
+    const html = quotaHtml(data);
+    if (box._rendered !== html) { box.innerHTML = html; box._rendered = html; }
+  } catch (e) { if (!box.hasChildNodes()) box.textContent = 'Не удалось прочитать лимиты'; }
+}
+
 async function openOverview() {
   const mine = ++ask;
   stopPlayback(); selected = null; renderEntries(); setPressedView('overview-btn');
@@ -632,7 +694,7 @@ async function openOverview() {
   $('overview-content').innerHTML = `<dl class="overview-stats"><div><dt>Встреч в архиве</dt><dd>${Number(data.count).toLocaleString('ru-RU')}</dd></div>
     <div><dt>Общая длительность</dt><dd>${duration}</dd></div></dl>
     <h2>Задачи</h2>${tasks ? `${filters}<ul class="sum overview-tasks">${tasks}</ul>` : '<p class="d">В итогах встреч пока нет задач.</p>'}
-    ${data.quotas.length ? `<h2>Квоты</h2>${data.quotas.map(q => `<div class="opt"><span>${esc(q.label)}</span><span class="d">${esc(q.value)}</span></div>`).join('')}` : ''}
+    <div id="quota-box">${quotaHtml(data)}</div>
     ${data.recovery_count ? `<h2>Восстановление записей</h2><div class="opt"><span>Незавершённых записей</span>
       <span class="d">${Number(data.recovery_count).toLocaleString('ru-RU')}</span><button class="btn" id="recovery-open">Открыть папку</button></div>` : ''}`;
   const content = $('overview-content');
@@ -717,6 +779,7 @@ async function openSettings() {
     : type === 'number' ? `<input class="field" type="number" min="${k === 'silence_ask_min' ? 0 : 1}" max="240" data-k="${k}" value="${s[k]}">`
     : `<select data-k="${k}">${ch.map(([v, l]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   $('sheet').innerHTML = `<div class="wrap set"><button class="btn back" id="back">К списку</button><h1>Настройки</h1>
+    <div id="quota-box"></div>
     <h2>Подключение</h2>
     <form id="cloud-form"><label for="cloud-proxy">Прокси для облачных сервисов</label>
       <p>Groq, Deepgram и проверка ключей. Оставьте поле пустым для системных настроек. Укажите адрес без логина и пароля.</p>
@@ -727,11 +790,12 @@ async function openSettings() {
     ${s.local ? `<div class="opt"><span>Знакомые голоса</span><span class="d">${s.voices.length ? esc(s.voices.join(', ')) : 'Пока никого. Подпишите спикера во встрече, и голос запомнится.'}</span>
       ${s.voices.length ? '<button class="btn" id="s-forget">Забыть всех</button>' : ''}</div>` : ''}
     <div class="opt"><span>Папка с записями</span><span class="d">${esc(s.output_dir)}</span><button class="btn" id="s-folder">Открыть</button></div>
-    <h2>О названии</h2><div class="about">${MARK}<p>I <s>need</s> to go. Протокол больше не держит: встреча кончилась, можно идти, итог уже записан.</p>
-      <button class="btn" id="s-intro">Показать</button></div></div>`;
+    <h2>О приложении</h2><div class="about">${MARK}<div><b>Itogo</b> · Версия ${esc(s.version)}
+      <div class="d">Запись встреч и голосовой ввод для Windows</div>
+      <div class="d">Диктовка · Ctrl+Alt+F9 &nbsp; Отмена · Ctrl+Alt+F10</div></div></div></div>`;
   $('sheet').scrollTop = keep;
   $('back').onclick = home;
-  $('s-intro').onclick = intro;
+  nextQuotaUpdate = 0; refreshQuotas();
   if ($('s-forget')) $('s-forget').onclick = () => armed($('s-forget'), 'Точно?', () => api('voices/forget').then(openSettings, fail));
   $('s-folder').onclick = () => api('open_folder').catch(fail);
   $('cloud-form').onsubmit = async event => {
@@ -861,6 +925,7 @@ async function loadEntries(force) {
 async function tick() {
   try {
     const s = await api('state?full=false', null, 'GET'), before = aiState;
+    refreshQuotas();
     renderStatus(s); renderQueue(s.intake || []);
     aiState = s.ai || { working: [], errors: {} };
     if (s.focus) { const f = await api('focus'); if (f.rel) { await loadEntries(true); openEntry(f.rel); return; } }

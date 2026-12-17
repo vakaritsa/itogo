@@ -71,6 +71,10 @@
   .stop:hover { background:#A5120A; }
   body:is([data-s="recording"],[data-s="paused"]) .rec { display:none; }
   body:is([data-s="recording"],[data-s="paused"]) .stop { display:inline-block; }
+  #skip { display:none; }
+  body:is([data-s="recording"],[data-s="paused"]):not([data-dictation]) #skip { display:block; }
+  body:is([data-s="recording"],[data-s="paused"]) .bar button:not(.icon) { padding:0 8px; font-size:12px; }
+  body:is([data-s="recording"],[data-s="paused"]) .grip { padding-left:8px; gap:5px; }
   .pause, .resume { display:none; }
   body[data-s="recording"] .pause, body[data-s="paused"] .resume { display:inline-block; }
   body[data-s="paused"] .mark rect:nth-child(2) { fill:var(--dim); translate:0 -12px; }
@@ -104,7 +108,8 @@
     <button class="rec" data-kind="mic" title="Разговор рядом или телефон на громкой связи">Микрофон</button>
     <button class="pause" data-act="record/pause" title="Не писать, пока не продолжите">Пауза</button>
     <button class="resume yes" data-act="record/resume">Продолжить</button>
-    <button class="stop" data-act="record/stop">Остановить</button>
+    <button class="stop" data-act="record/stop" title="Завершить и расшифровать">Стоп</button>
+    <button id="skip" title="Завершить и сохранить аудио без отправки в облако">Без расшифровки</button>
     <button class="icon" data-act="open_journal" title="Встречи и настройки" aria-label="Встречи и настройки"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
     <button class="icon close" data-act="toolbar/close" title="Скрыть. Вернуть: значок в трее" aria-label="Скрыть"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
   </div>
@@ -140,9 +145,19 @@
     if (document.body.dataset.s === 'fault') post('open_journal');
   });
 
+  $('skip').onclick = async () => {
+    const name = $('skip').dataset.session;
+    if (!name) return;
+    try {
+      const r = await fetch('/api/record/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name})});
+      if (!r.ok) throw new Error();
+      refresh();
+    } catch { post('open_journal'); }
+  };
   let mode = 'idle';
   function render(s) {
     const r = s.recorder || {};
+    $('skip').dataset.session = r.session || '';
     const intake = s.intake || [];
     const failed = intake.filter(i => i.state === 'failed').length;
     const waiting = intake.filter(i => i.state === 'waiting');
@@ -166,8 +181,8 @@
     } else if (failed) {
       mode = 'fault'; label = 'Сбой обработки'; sub = 'Открыть журнал';
     } else if (working) {
-      mode = 'work'; label = 'Расшифровываю';
-      sub = working > 1 ? `в очереди ${working}` : 'почти готово';
+      mode = 'work'; label = intake.some(i => i.state === 'processing') ? 'Расшифровываю' : 'В очереди';
+      sub = working > 1 ? `в очереди ${working}` : 'Отмена в журнале';
     } else if (waiting.length) {
       mode = 'work'; label = 'Отложено';
       sub = waiting[0].error || 'повторю позже';

@@ -16,11 +16,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.2.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.3";
+    const string App = "Itogo", Version = "1.3.2";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
@@ -258,9 +258,24 @@ static class Setup
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 10);
 
-            var logo = new PictureBox { Location = new Point(32, 28), Size = new Size(56, 56),
-                SizeMode = PictureBoxSizeMode.Zoom, Image = new Icon(Assembly.GetExecutingAssembly()
-                    .GetManifestResourceStream("app.ico"), 128, 128).ToBitmap() };
+            // Геометрия из transcriber/brand.py. Icon.ToBitmap в .NET Framework
+            // может упасть на PNG-кадре ICO ещё до открытия окна.
+            var logo = new PictureBox { Location = new Point(32, 28), Size = new Size(56, 56) };
+            logo.Paint += (sender, e) =>
+            {
+                var g = e.Graphics;
+                g.ScaleTransform(logo.ClientSize.Width / 148f, logo.ClientSize.Height / 148f);
+                using (var brush = new SolidBrush(Color.FromArgb(255, 191, 36)))
+                {
+                    g.FillRectangle(brush, 7, 58, 28, 57);
+                    brush.Color = Color.FromArgb(250, 138, 130);
+                    g.FillRectangle(brush, 42.5f, 0, 28, 97);
+                    brush.Color = Color.FromArgb(56, 193, 255);
+                    g.FillRectangle(brush, 78, 42, 28, 106);
+                    brush.Color = Color.FromArgb(70, 190, 112);
+                    g.FillRectangle(brush, 113, 22, 28, 61);
+                }
+            };
             var title = new Label { Text = App, Font = new Font("Segoe UI Semibold", 24),
                 Location = new Point(98, 30), AutoSize = true };
             note.Text = "Записывает созвоны, расшифровывает и пишет итог.";

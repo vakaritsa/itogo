@@ -387,6 +387,18 @@ def build_app(state) -> FastAPI:
         return {"ok": True, "session": session.dir.name}
 
     # --- приёмка ---
+    @app.post("/api/record/cancel")
+    def api_stop_without_transcription(body: dict = Body(default={})):
+        if not state.cancel_recording(str((body or {}).get("name", ""))):
+            raise HTTPException(409, "Запись уже завершена или недоступна")
+        return {"ok": True}
+
+    @app.post("/api/intake/cancel")
+    def api_intake_cancel(body: dict = Body(default={})):
+        if not state.cancel_intake(str((body or {}).get("name", ""))):
+            raise HTTPException(409, "Расшифровка уже завершена или запись недоступна")
+        return {"ok": True}
+
     @app.post("/api/intake/retry")
     def api_intake_retry(body: dict = Body(default={})):
         return {"ok": state.retry_intake(str((body or {}).get("name", "")))}

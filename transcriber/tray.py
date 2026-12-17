@@ -207,7 +207,7 @@ def _status(snap: dict) -> str:
         return s
     if any(i["state"] == "failed" for i in intake):
         return "fault"
-    if intake:
+    if any(i["state"] != "cancelled" for i in intake):
         return "working"
     return s
 
@@ -407,6 +407,10 @@ def main() -> None:
                                              visible=recording),
                             pystray.MenuItem("Остановить запись",
                                              lambda i, it: state.stop_recording(),
+                                             visible=recording),
+                            pystray.MenuItem("Завершить без расшифровки",
+                                             lambda i, it: state.cancel_recording(
+                                                 state._recorder_status().get("session")),
                                              visible=recording),
                             pystray.Menu.SEPARATOR,
                             pystray.MenuItem("Диктовка · Ctrl+Alt+F9", None, enabled=False),

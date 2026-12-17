@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import re
 import wave
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -82,31 +81,51 @@ def comparison(root: Path, rel: str) -> dict:
             "open_tasks": [t["text"] for t in read_tasks(before) if not t["done"]]}
 
 
+def _reset_at(raw: str, observed: float) -> float | None:
+    """Groq возвращает длительность, Retry-After может содержать число секунд."""
+    match = re.fullmatch(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?", raw)
+    if raw and match:
+        duration = sum(float(n or 0) * scale for n, scale in
+                       zip(match.groups(), (86400, 3600, 60, 1, .001)))
+    elif re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        duration = float(raw)
+    else:
+        return None
+    return observed + duration if duration <= 366 * 86400 else None
+
+
 def quota_rows(cfg) -> list[dict]:
     from .quota import snapshot
 
     rows = []
     for item in snapshot(cfg):
         headers = item["headers"]
-        observed = datetime.fromtimestamp(item["observed_at"]).strftime("%d.%m %H:%M")
-        label = f"{item['provider']} · {item['model']} · на {observed}"
+        provider = item["provider"]
+        at = item["observed_at"]
+        base = {k: item[k] for k in ("provider", "model", "operation", "observed_at")}
         for key, value in headers.items():
-            if "remaining" not in key:
+            retry = key == "retry-after"
+            if "remaining" not in key and not retry:
                 continue
             unit = key.partition("remaining")[2].lstrip("-") or "остаток"
-            limit = headers.get(key.replace("remaining", "limit"))
-            reset = headers.get(key.replace("remaining", "reset"))
-            shown = f"{value} / {limit}" if limit else str(value)
-            if reset:
-                shown += f" · сброс {reset}"
-            unit = {"tokens": "токены", "requests": "запросы",
-                    "audio-seconds": "секунды аудио"}.get(unit, unit)
-            if unit == "секунды аудио" and value.isdecimal():
-                shown += f" · ≈ {int(value) // 60} мин"
-            rows.append({"label": f"{label} · {unit}", "value": shown})
-        if "retry-after" in headers:
-            rows.append({"label": f"{label} · повтор", "value": headers["retry-after"]})
+            label = {"tokens": "Токены", "requests": "Запросы",
+                     "audio-seconds": "Секунды аудио"}.get(unit, unit)
+            if provider == "groq":
+                label = {"requests": "Запросы за сутки", "tokens": "Токены за минуту"}.get(unit, label)
+            limit = None if retry else headers.get(key.replace("remaining", "limit"))
+            reset = value if retry else headers.get(key.replace("remaining", "reset"), "")
+            valid = (limit and limit.isascii() and limit.isdecimal() and value.isascii()
+                     and value.isdecimal() and 0 <= int(value) <= int(limit) and int(limit) > 0)
+            rows.append({**base, "label": "Повтор запроса" if retry else label,
+                         "value": f"{value} / {limit}" if limit else value,
+                         "percent": 100 * int(value) / int(limit) if valid else None,
+                         "reset_at": _reset_at(reset, at) if retry or not reset.isdecimal() else None,
+                         "retry": retry})
     return rows
+
+
+def quota_providers(cfg):
+    return [name for name in ("groq", "deepgram") if getattr(cfg, name + "_api_key", "")]
 
 
 def register(app, state):
@@ -129,10 +148,14 @@ def register(app, state):
                      bool(folders and _tracks(archive, f"---\ndate: {e['date']}\n---")))
                 for e in entries]
 
+    @app.get("/api/quotas")
+    def quotas():
+        return {"quotas": quota_rows(state.cfg), "providers": quota_providers(state.cfg)}
+
     @app.get("/api/overview")
     def overview():
         count = sum(1 for _ in recovery.iterdir()) if recovery.is_dir() else 0
-        return {**index.overview(root), "quotas": quota_rows(state.cfg),
+        return {**index.overview(root), "quotas": quota_rows(state.cfg), "providers": quota_providers(state.cfg),
                 "recovery_count": count}
 
     @app.post("/api/recovery/open")

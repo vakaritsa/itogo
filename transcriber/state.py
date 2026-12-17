@@ -83,6 +83,16 @@ class AppState:
         if self.watcher is not None and self.watcher.meeting:
             self.watcher.dismiss()
 
+    def cancel_recording(self, name: str) -> bool:
+        if self.recorder is None or not name:
+            return False
+        if not self.recorder.stop_without_transcription(name):
+            # Звонок мог завершиться сам между отрисовкой кнопки и нажатием.
+            return self.cancel_intake(name)
+        if self.watcher is not None and self.watcher.meeting:
+            self.watcher.dismiss()
+        return True
+
     def open_journal(self) -> None:
         if self.on_open_journal is not None:
             self.on_open_journal()
@@ -251,20 +261,52 @@ class AppState:
     def _pending_session(self, name: str) -> Session | None:
         pending = Path(self.cfg.always_on.pending_dir).resolve()
         d = (pending / name).resolve()
-        if d.parent != pending or not (d / META).exists():
+        if not name or name != d.name or d.parent != pending or not (d / META).exists():
             return None
         return Session(dir=d)
 
-    def retry_intake(self, name: str) -> bool:
-        """Сбойную запись — обратно в очередь, со свежим счётчиком попыток."""
+    def cancel_intake(self, name: str) -> bool:
+        from .cancellation import MARKER
+        from .work_queue import RESULT, queue_lock, read_queue_meta
+
         s = self._pending_session(name)
-        if s is None or s.read_meta().get("state") != "failed":
+        if s is None:
             return False
-        s.update_meta(state="ready", attempts=0, error=None, retry_at=None)
-        return True
+        with queue_lock(s.dir) as locked:
+            if not locked or (s.dir / RESULT).exists():
+                return False
+            meta = read_queue_meta(s)
+            if not meta or meta["state"] not in ("ready", "failed"):
+                return False
+            (s.dir / MARKER).touch()
+            return True
+
+    def retry_intake(self, name: str, *, allow_cancelled: bool = True) -> bool:
+        """Вернуть запись в очередь. Общая команда не снимает отмену."""
+        from .cancellation import MARKER, cancelled
+        from .work_queue import queue_lock
+
+        s = self._pending_session(name)
+        if s is None:
+            return False
+        with queue_lock(s.dir) as locked:
+            if not locked:
+                return False
+            held = cancelled(s.dir)
+            if held and not allow_cancelled:
+                return False
+            if not held and s.read_meta().get("state") != "failed":
+                return False
+            with self._lock:
+                if self._processing == name:
+                    return False
+            s.update_meta(state="ready", attempts=0, error=None, retry_at=None)
+            if held:
+                (s.dir / MARKER).unlink()
+            return True
 
     def retry_all(self) -> int:
-        return sum(self.retry_intake(i["name"]) for i in self._intake()
+        return sum(self.retry_intake(i["name"], allow_cancelled=False) for i in self._intake()
                    if i["state"] in ("failed", "waiting"))
 
     def delete_intake(self, name: str, recycle_fn=None) -> bool:
@@ -417,6 +459,7 @@ class AppState:
         return self.recorder.status()
 
     def _intake(self) -> list[dict]:
+        from .cancellation import cancelled
         from .work_queue import read_queue_meta
 
         pending = self.cfg.always_on.pending_dir
@@ -434,7 +477,10 @@ class AppState:
             state = meta.get("state")
             if state in ("recording", "done"):
                 continue                      # ещё пишется или уже расшифровано
-            if d.name == processing:
+            if cancelled(d):
+                state = "cancelling" if d.name == processing else "cancelled"
+                meta["error"] = meta["retry_at"] = None
+            elif d.name == processing:
                 state = "processing"
             elif state == "failed":
                 # ещё будет повтор (лимит, нет сети) — это ожидание, а не сбой

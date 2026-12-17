@@ -156,3 +156,37 @@ def test_new_recordings_keep_seconds_in_statistics(tmp_path):
     doc = render([], datetime(2026, 7, 24), 3599, None, "none")
     meeting(tmp_path).write_text(doc, encoding="utf-8")
     assert stats(tmp_path)["duration_sec"] == 3599
+
+
+def test_quota_panel_and_version(tmp_path, monkeypatch):
+    from transcriber import __version__
+    c, state = client(tmp_path)
+    assert c.get("/api/settings").json()["version"] == __version__
+    monkeypatch.setattr(quota, "_observations", {})
+    state.cfg.groq_api_key = "private-example"
+    assert c.get("/api/quotas").json()["quotas"] == []
+    quota.observe("groq", "llm", "text", state.cfg.groq_api_key, {
+        "X-RateLimit-Limit-Tokens": "500", "X-RateLimit-Remaining-Tokens": "125",
+        "X-RateLimit-Reset-Tokens": "2m30.5s", "X-RateLimit-Remaining-Requests": "0",
+        "X-RateLimit-Limit-Requests": "100", "retry-after": "5"})
+    response = c.get("/api/quotas")
+    assert state.cfg.groq_api_key not in response.text
+    data = response.json()
+    assert "groq" in data["providers"]
+    tokens, requests, retry = data["quotas"]
+    assert tokens["percent"] == 25 and tokens["label"] == "Токены за минуту"
+    assert tokens["reset_at"] == tokens["observed_at"] + 150.5
+    assert requests["percent"] == 0
+    assert retry["reset_at"] == retry["observed_at"] + 5
+    state.cfg.groq_api_key = "replacement"
+    assert not c.get("/api/quotas").json()["quotas"]
+
+
+def test_unknown_quota_cannot_produce_a_bar(tmp_path, monkeypatch):
+    c, state = client(tmp_path)
+    monkeypatch.setattr(quota, "_observations", {})
+    state.cfg.deepgram_api_key = "test-key"
+    for limit in ("0", "unknown", "5", ""):
+        quota.observe("deepgram", "stt", "test", state.cfg.deepgram_api_key,
+                      {"dg-ratelimit-remaining": "10", "dg-ratelimit-limit": limit})
+        assert c.get("/api/quotas").json()["quotas"][0]["percent"] is None

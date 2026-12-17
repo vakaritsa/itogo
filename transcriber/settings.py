@@ -47,6 +47,8 @@ def read(state, autostart_fn=None) -> dict:
         out["autostart"] = autostart_fn()
     except Exception:
         out["autostart"] = None
+    from . import __version__
+    out["version"] = __version__
     out["output_dir"] = str(ao.root)
     out["keys"] = keys.public(state.cfg)
     out["voices"] = voices.known()

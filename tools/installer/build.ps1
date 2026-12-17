@@ -64,7 +64,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist 'ItogoSetup.exe'
-Invoke-Checked { & $csc @opt @ref "/resource:$zip,payload.zip" "/resource:$ico,app.ico" "/out:$out" (Join-Path $here 'Setup.cs') }
+Invoke-Checked { & $csc @opt @ref "/resource:$zip,payload.zip" "/out:$out" (Join-Path $here 'Setup.cs') }
+Invoke-Checked { powershell.exe -NoProfile -STA -File (Join-Path $here 'test-window.ps1') -Installer $out }
 # 6. то же самое архивом, без установщика
 $folder = Join-Path $Work 'zip\Itogo'
 New-Item -ItemType Directory -Force $folder | Out-Null

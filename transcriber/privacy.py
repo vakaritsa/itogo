@@ -11,5 +11,7 @@ def enabled(cfg) -> bool:
 
 
 def require_cloud(cfg) -> None:
+    from .cancellation import check
+    check()
     if enabled(cfg):
         raise CloudBlocked("Запрос отменён: включён приватный режим")

@@ -11,7 +11,7 @@ import shutil
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .session import MANUAL_MIN_SEC, Session
@@ -46,6 +46,7 @@ class Recorder:
         self.vad = vad or make_vad()
         self.noise_floor = noise_floor
         self.auto = auto                     # открывать запись по речи
+        self._skip_until_silence = None
         self.manual_silence_stop_sec = manual_silence_stop_sec
         self.silence_ask_sec = silence_ask_sec   # спросить «остановить?»
         self.cutter = SegmentCutter(
@@ -121,6 +122,8 @@ class Recorder:
         with self._lock:
             was_enabled = self.auto
             self.auto = enabled
+            if not enabled:
+                self._skip_until_silence = None
             if was_enabled and not enabled and self._manual_kind is None:
                 self._finish_open_segment()
 
@@ -157,6 +160,7 @@ class Recorder:
             self._paused = False
             self._open(source_app=source_app, kind=kind, capture_mode="manual")
             self._manual_kind = kind
+            self._skip_until_silence = None
             self._manual_silence = self._quiet_since_ask = 0.0
             return True
 
@@ -164,6 +168,21 @@ class Recorder:
         """Остановить запись, сохранив её."""
         with self._lock:
             self._finish_open_segment()
+
+    def stop_without_transcription(self, name: str) -> bool:
+        from ..cancellation import MARKER
+
+        with self._lock:
+            if self._session is None or self._session.dir.name != name:
+                return False
+            # Сначала запретить отправку, затем закрыть WAV и опубликовать ready.
+            (self._session.dir / MARKER).touch()
+            if self.auto:
+                self._skip_until_silence = 0.0
+            self.cutter.reset()
+            self._pad_pairs.clear()
+            self._close_segment(keep=True)
+            return True
 
     def end_current_segment(self) -> None:
         """Завершить текущую запись вручную, сохранив её и продолжив слушать."""
@@ -341,6 +360,12 @@ class Recorder:
         # речь на ЛЮБОЙ дорожке открывает сегмент: и когда говорят вам,
         # и когда говорите вы в тишине с той стороны
         speech = self._speech(mic_frame, sys_frame)
+        if self._skip_until_silence is not None:
+            # Не открыть новую запись тут же на следующем слове той же беседы.
+            self._skip_until_silence = 0.0 if speech else self._skip_until_silence + FRAME_MS / 1000
+            if self._skip_until_silence >= self.cutter.silence_timeout_sec:
+                self._skip_until_silence = None
+            return
         was_open = self._session is not None
 
         for ev in self.cutter.feed(sys_frame, speech=speech):
@@ -401,6 +426,7 @@ class Recorder:
             if sys is not None:
                 sys.close()
         if keep:
-            session.finish(duration_sec=elapsed)
+            session.update_meta(state="ready", duration_sec=elapsed,
+                                retry_at=(datetime.now() + timedelta(seconds=15)).isoformat())
         else:
             session.discard()

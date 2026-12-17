@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from . import speechpack, vocab
+from . import cancellation, speechpack, vocab
 from .atomic import write_text
 from .capture.session import Session, session_started
 from .capture.vad import NOISE_FLOOR, voiced_frames, voiced_seconds
@@ -334,7 +334,9 @@ def sessions_to_work(pending_dir: Path, now: datetime | None = None) -> list[Ses
         if meta is None:
             continue
         state = meta.get("state")
-        if state == "ready":
+        if cancellation.cancelled(session.dir):
+            continue
+        if state == "ready" and _due(meta, now):
             out.append(session)
         elif (state == "failed" and int(meta.get("attempts", 0)) < MAX_ATTEMPTS
               and _due(meta, now)):
@@ -357,6 +359,13 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
                 refine_fn = partial(refine, cfg=cfg)
     diarize_fn = diarize_fn or _default_diarize
     to_opus_fn = to_opus_fn or to_opus
+    stt_fn = cancellation.guarded(stt_fn)
+    diarize_fn = cancellation.guarded(diarize_fn)
+    to_opus_fn = cancellation.guarded(to_opus_fn)
+    if diarized_fn:
+        diarized_fn = cancellation.guarded(diarized_fn)
+    if refine_fn:
+        refine_fn = cancellation.guarded(refine_fn)
     scan_mic_frames = voiced_fn is None
     voiced_fn = voiced_fn or voiced_seconds
 
@@ -457,8 +466,9 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
         meta = read_queue_meta(session)
         if meta is None or meta["state"] not in ("ready", "failed"):
             return None
-        if scheduled and meta["state"] == "failed" and (
-                int(meta.get("attempts", 0)) >= MAX_ATTEMPTS or not _due(meta, datetime.now())):
+        if cancellation.cancelled(session.dir) or (scheduled and not _due(meta, datetime.now())):
+            return None
+        if scheduled and meta["state"] == "failed" and int(meta.get("attempts", 0)) >= MAX_ATTEMPTS:
             return None
         started = datetime.fromisoformat(meta["started"])
         root = cfg.always_on.root
@@ -471,9 +481,14 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
             out = (find_transcript(folder, session.dir.name, queue_id, preferred)
                    if preferred is not None or queue_id is None else None)
             if out is None and result is None:
-                result = _recognize(session, cfg, meta, started, stt_fn, diarize_fn,
-                                    to_opus_fn, voiced_fn, diarized_fn, refine_fn)
-                write_json(session.dir / RESULT, result)
+                with cancellation.processing(session.dir):
+                    result = _recognize(session, cfg, meta, started, stt_fn, diarize_fn,
+                                        to_opus_fn, voiced_fn, diarized_fn, refine_fn)
+                # После фиксации результата распознавание уже закончено.
+                with queue_lock(session.dir) as publishing:
+                    if not publishing or cancellation.cancelled(session.dir):
+                        return None
+                    write_json(session.dir / RESULT, result)
             if result is not None and result["speakers"]:
                 write_json(session.dir / "speakers.json", result["speakers"])
             if out is None:
@@ -488,7 +503,11 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
                 write_text(out, result["markdown"])
             record_completion(pending, session, out, queue_id)
             session.update_meta(state="done", error=None, retry_at=None)
+        except cancellation.Cancelled:
+            return None
         except Exception as exc:
+            if cancellation.cancelled(session.dir):
+                return None
             try:
                 _defer(session, meta, exc)
             except Exception:

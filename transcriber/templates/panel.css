@@ -102,7 +102,9 @@ svg.i { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stro
 .job { padding:8px 11px; font-size:13px; color:var(--dim); }
 .job b { display:block; font-size:15px; color:var(--text); }
 .job.bad b { color:var(--warn); }
-.job .row { display:flex; gap:6px; margin-top:8px; }
+#skip-stt { width:100%; margin-top:10px; background:transparent; color:white; border:1px solid #ffffff88; font-size:13px; }
+#skip-stt:hover { background:#ffffff22; }
+.job .row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
 .job .btn { height:30px; font-size:13px; padding:0 12px; }
 .foot { display:flex; gap:8px; padding:10px 12px 12px; border-top:1px solid var(--line); }
 .foot .btn { flex:1; padding:0 8px; }
@@ -223,7 +225,22 @@ svg.i { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stro
 .pen path { opacity:0; }
 .pen .strike { stroke:#F0281E; stroke-width:7; }
 .about { display:flex; align-items:center; gap:18px; padding:16px 0; }
-.about .mark { height:44px; }
+.about .mark { height:40px; }
+.about .d { margin-top:4px; }
+.provider { margin-top:14px; padding:16px; border:1px solid var(--line); border-radius:14px; background:var(--fill); }
+.provider p { margin:5px 0 0; }
+.meter-group { margin-top:10px; }
+.meter-group + .meter-group { padding-top:14px; border-top:1px solid var(--line); }
+.meter-top { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 14px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.meter-top.d { max-width:none; }
+.meter-row { margin:12px 0 4px; font-size:14px; }
+.meter { height:7px; background:var(--pick); border-radius:8px; overflow:hidden; margin:6px 0; }
+.meter > div { height:100%; background:#1979bd; border-radius:inherit; }
+@media (prefers-color-scheme:dark) { .meter > div { background:var(--l2); } }
+.meter.warn > div { background:#d9900b; }
+.meter.low > div { background:var(--danger); }
+.old .meter > div { background:var(--dim); }
+#cloud-form .field { max-width:100%; margin:4px 0; }
 
 /* ---------- настройки ---------- */
 .set { max-width:780px; }
