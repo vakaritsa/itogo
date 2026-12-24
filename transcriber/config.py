@@ -188,6 +188,7 @@ class Config:
     offline_fallback: bool = True        # при обрыве связи считать локально
     offline_model: str = "small"         # в офлайне важнее скорость, чем качество
     always_on: AlwaysOn = field(default_factory=AlwaysOn)
+    check_updates: bool = True           # раз в сутки спросить GitHub о новой версии
     cloud_proxy: str = ""
     use_relay: bool = False              # к Groq и Deepgram через посредника, см. relay.py
     relay_code: str = ""                 # код доступа, наружу не показывается

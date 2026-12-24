@@ -2,6 +2,7 @@
 // Всё ставится в профиль пользователя, права администратора не нужны.
 //   ItogoSetup.exe                         окно
 //   ItogoSetup.exe /S [/D=папка] [/NOLINKS] без вопросов
+//   ItogoSetup.exe /UPDATE [/D=папка]       запускает сама Itogo: дождаться её выхода, обновить, открыть снова
 //   Uninstall.exe [/S]                     удаление (тот же код, без архива внутри)
 using System;
 using System.Diagnostics;
@@ -16,11 +17,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.16.0.0")]
+[assembly: AssemblyVersion("1.17.0.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.16.0";
+    const string App = "Itogo", Version = "1.17.0";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
@@ -55,7 +56,7 @@ static class Setup
             if (!setup) return Uninstall(args, silent);
             string dir = d == null ? DefaultDir : Path.GetFullPath(d.Substring(3));
             if (silent) { Install(dir, links, links, p => { }); return 0; }
-            Application.Run(new Window(dir));
+            Application.Run(new Window(dir, args.Contains("/UPDATE", StringComparer.OrdinalIgnoreCase)));
             return 0;
         }
         catch (Exception e)
@@ -65,18 +66,36 @@ static class Setup
         }
     }
 
+    // Программа закрывается не мгновенно: сохраняет запись и гасит окна.
+    static void WaitForExit(string dir)
+    {
+        for (int i = 0; i < 180; i++)
+        {
+            Mutex tray;
+            bool open = Mutex.TryOpenExisting(@"Local\AgentTranscribator.Tray", out tray);
+            if (open) tray.Dispose();
+            if (!open && !AppRunning(dir, false)) return;
+            Thread.Sleep(500);
+        }
+    }
+
     // --- установка ---
     public static void Install(string dir, bool desktop, bool autostart, Action<int> progress)
     {
         if (Directory.Exists(dir) && !IsOurs(dir) && !OnlyUserFiles(dir))
             throw new Exception("Папка занята другими файлами:\n" + dir);
-        Mutex tray;
-        if (Mutex.TryOpenExisting(@"Local\AgentTranscribator.Tray", out tray))
+        // Держим блокировку программы до конца: случайно открытая Itogo не запустится посреди замены файлов.
+        bool free;
+        using (new Mutex(false, @"Local\AgentTranscribator.Tray", out free))
         {
-            tray.Dispose();
-            throw new Exception("Завершите запись и выйдите из Itogo через значок в трее. Затем повторите установку.");
+            if (!free) throw new Exception("Завершите запись и выйдите из Itogo через значок в трее. Затем повторите установку.");
+            if (AppRunning(dir, false)) throw new Exception("Завершите запись и закройте Itogo и посредник. Затем повторите.");
+            Copy(dir, desktop, autostart, progress);
         }
-        if (AppRunning(dir, false)) throw new Exception("Завершите запись и закройте Itogo и посредник. Затем повторите.");
+    }
+
+    static void Copy(string dir, bool desktop, bool autostart, Action<int> progress)
+    {
         Directory.CreateDirectory(dir);
         string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             + Path.DirectorySeparatorChar;
@@ -266,9 +285,14 @@ static class Setup
         readonly Label note = new Label();
         bool done, busy;
 
-        public Window(string dir)
+        readonly bool update;
+
+        public Window(string dir) : this(dir, false) { }
+
+        public Window(string dir, bool update)
         {
             this.dir = dir;
+            this.update = update;
             Text = App;
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             AutoScaleDimensions = new SizeF(96, 96);
@@ -324,6 +348,10 @@ static class Setup
             AcceptButton = go;
             Controls.AddRange(new Control[] { logo, title, note, desktop, autostart, bar, go });
             FormClosing += (s, e) => e.Cancel = busy;
+            if (!update) return;
+            // ярлыки и автозапуск человек уже настроил: при обновлении их не трогаем
+            desktop.Checked = autostart.Checked = desktop.Visible = autostart.Visible = false;
+            Shown += (s, e) => go.PerformClick();
         }
 
         new void Click(object s, EventArgs e)
@@ -337,7 +365,7 @@ static class Setup
             busy = true;
             go.Enabled = desktop.Visible = autostart.Visible = false;
             bar.Visible = true;
-            note.Text = "Устанавливаю…";
+            note.Text = update ? "Обновляю Itogo до версии " + Version + "…" : "Устанавливаю…";
             bool d = desktop.Checked, a = autostart.Checked;
             var work = new Thread(() =>
             {
@@ -345,6 +373,7 @@ static class Setup
                 int last = -1;
                 try
                 {
+                    if (update) WaitForExit(dir);
                     Install(dir, d, a, p => { if (p != last) { last = p; BeginInvoke((Action)(() => bar.Value = p)); } });
                 }
                 catch (Exception x) { error = x.Message; }
@@ -366,6 +395,7 @@ static class Setup
                 return;
             }
             done = true;
+            if (update) { go.PerformClick(); return; }
             note.Text = HasWebView() ? "Готово. Значок появится в трее, рядом с часами."
                 : "Готово, но нужен Microsoft Edge WebView2. Установите его с сайта Microsoft и запустите Itogo.";
             go.Text = "Запустить";

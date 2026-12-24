@@ -41,6 +41,7 @@ FIELDS = {
     "ai_enabled": ("root", bool, None),
     "ai_summary": ("root", bool, None),
     "voice_names": ("root", bool, None),
+    "check_updates": ("root", bool, None),
     "seen_hints": ("root", str, None),
 }
 

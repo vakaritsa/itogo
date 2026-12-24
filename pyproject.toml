@@ -1,6 +1,6 @@
 [project]
 name = "agent-transcribator"
-version = "1.16.0"
+version = "1.17.0"
 description = "Запись встреч и звонков в Windows, расшифровка русской речи по спикерам и ИИ-итоги"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

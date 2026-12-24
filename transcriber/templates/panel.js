@@ -1156,6 +1156,9 @@ const OPTS = [
   ['live_terms', 'terms', 'Свои переводы сокращений', 'По одному на строку: ESP = УЭЦН. Меняются сокращения и марки, которые остались в переводе латиницей.'],
   ['История перевода', null, 'translate'],
   ['live_history', 'switch', 'Хранить историю', 'Только текст, на этом компьютере. Смотрите в разделе «История».||Действует со следующего включения перевода.'],
+  ['Обновления', null, 'app'],
+  ['#update'],
+  ['check_updates', 'switch', 'Сообщать о новых версиях', 'Раз в сутки программа спрашивает GitHub.||Сама ничего не скачивает и не ставит. В приватном режиме не спрашивает.'],
   ['Запуск', null, 'app'],
   ['autostart', 'switch', 'Запускать вместе с Windows', 'Значок сразу появится в трее.'],
 ];
@@ -1255,6 +1258,34 @@ async function drawTools(mine, was = '') {
   if (loading(r.tools)) return setTimeout(() => mine === ask && drawTools(mine, now), 1000);
   if (was.includes('"loading"') && mine === ask) openSettings();      // скачалось: открылись новые настройки
 }
+/* новая версия: проверить → скачать → перезапустить */
+async function drawUpdate(mine, was = '', got = null) {
+  let u = got;
+  try { u = u || await api('update', null, 'GET'); } catch (e) { return; }
+  const box = $('update');
+  if (!box || mine !== ask) return;
+  const now = JSON.stringify(u);
+  if (now !== was) {
+    const line = u.state === 'loading' ? `Скачиваю: ${u.percent} %. Работать можно как обычно.`
+      : u.state === 'installing' ? 'Перезапускаю. Новая версия откроется сама.'
+      : u.state === 'ready' ? 'Скачано и проверено. Itogo закроется на минуту и откроется уже новой. Настройки и встречи останутся.'
+      : u.newer ? (u.can_install ? `Скачать ${gb(u.size)}. Потом останется нажать «Обновить».` : 'Эту копию обновляют вручную: скачайте файл со страницы на GitHub.')
+      : u.latest ? 'Это последняя версия.' : 'Проверить, вышла ли новая.';
+    const acts = u.state === 'loading' ? [['cancel', 'Отменить']] : u.state === 'installing' ? [] : u.state === 'ready' ? [['install', 'Обновить']] : u.newer ? [u.can_install ? ['get', 'Скачать'] : ['page', 'Открыть страницу']] : [['check', 'Проверить']];
+    const open = box.querySelector('details')?.open, focus = box.contains(document.activeElement) && document.activeElement.matches('[data-up]');
+    box.innerHTML = `<span>${u.newer ? 'Вышла версия ' + esc(u.latest) : 'Версия ' + esc(u.current)}</span>
+      <span class="d"><span role="status">${line}</span>${u.error ? `<span class="err"> ${esc(u.error)}</span>` : ''}${u.newer && u.notes ? `<details ${open ? 'open' : ''}><summary>Что нового</summary><div class="notes">${esc(u.notes.split(/\n#+ *Как обновиться/)[0].replace(/^#+ */gm, '').replace(/\*\*/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'))}</div></details>` : ''}</span>
+      ${acts.map(([a, t]) => `<button class="btn${a === 'install' ? ' main' : ''}" type="button" data-up="${a}">${t}</button>`).join('')}`;
+    box.querySelectorAll('[data-up]').forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try {
+        drawUpdate(mine, '', await api('update/' + b.dataset.up));
+      } catch (e) { fail(e); drawUpdate(mine); }
+    });
+    if (focus) box.querySelector('[data-up]')?.focus({ preventScroll: true });
+  }
+  if (['loading', 'installing'].includes(u.state)) setTimeout(() => drawUpdate(mine, now), 1000);
+}
 async function selfCheck() {
   const b = $('check-go'), out = $('check'), mine = ask;
   b.disabled = true; out.innerHTML = '<p class="d">Проверяю звук, ключи и модели. Это займёт до минуты.</p>';
@@ -1323,6 +1354,7 @@ async function openSettings() {
     '#folder': ['Где лежат записи', `<div class="opt"><span>Папка с записями</span><span class="d">${esc(s.output_dir)}</span><button class="btn" id="s-folder">Открыть</button></div>`],
     '#voices': [null, s.can_voice || s.voices.length ? `<div class="opt"><span>Знакомые голоса</span><span class="d">${s.voices.length ? esc(s.voices.join(', ')) : 'Пока никого. Подпишите собеседника во встрече, и голос запомнится.'}</span>
       ${s.voices.length ? '<button class="btn" id="s-forget">Забыть всех</button>' : ''}</div>` : ''],
+    '#update': [null, '<div class="opt" id="update"></div>'],
     '#mt': [null, '<div class="opt" id="mt"></div>'],
   };
   const cards = Object.fromEntries(SET_TABS.map(([id]) => [id, []]));
@@ -1401,7 +1433,7 @@ async function openSettings() {
     } catch (e) { fail(e); }
   };
   wireKeys(openSettings);
-  drawTools(mine);
+  drawTools(mine); drawUpdate(mine);
   $('check-go').onclick = selfCheck;
   const need = [...(s.can_transcribe ? [] : ['privacy_mode', 'offline_fallback']), ...(s.can_voice ? [] : ['voice_names'])];
   for (const k of need) {                              // инструмент для этого ещё не скачан
@@ -1422,6 +1454,7 @@ async function openSettings() {
     try { await api('settings', { [el.dataset.k]: v }); toast('Сохранено'); el.defaultValue = el.value; follow(); if (['privacy_mode', 'diarization_engine', 'ai_enabled', 'ai_summary'].includes(el.dataset.k) && mine === ask) openSettings(); } catch (e) { fail(e); openSettings(); }
   });
 }
+$('update-row').onclick = () => settingsAt('app');
 $('gear').onclick = () => $('gear').getAttribute('aria-pressed') === 'true' ? home() : openSettings();
 
 const saw = (name) => api('settings', { seen_hints: name }).catch(() => {});     // программа добавит к уже показанным
@@ -1572,6 +1605,7 @@ async function tick() {
     const s = await api('state?full=false', null, 'GET'), before = aiState;
     refreshQuotas();
     renderStatus(s); renderQueue(s.intake || []);
+    $('update-row').hidden = !s.update; if (s.update) $('update-row').querySelector('span').textContent = `Вышла версия ${s.update}`;
     aiState = s.ai || { working: [], errors: {} };
     if (s.focus) { const f = await api('focus'); if (f.rel) { await loadEntries(true); openEntry(f.rel); return; } }
     const typing = ['ppl', 'series', 'project-form', 'ask-here'].some(id => $(id)?.contains(document.activeElement));

@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from . import updates
 from .capture.session import META, Session
 from .journal import list_entries
 from .privacy import is_private
@@ -26,6 +27,7 @@ class AppState:
         self.watcher = watcher            # MeetingWatcher или None
         self.detect_fn = detect_fn        # () -> название созвона или None
         self.on_open_journal = None       # ставит супервизор: открыть окно журнала
+        self.on_quit = None               # закрыть программу, как из меню
         self.on_open_live = None          # открыть окно живого перевода
         self.live = None                  # LiveTranslation, пока включён перевод
         self._live_run = 0
@@ -678,4 +680,5 @@ class AppState:
             "intake": self._intake(),
             "filed": list_entries(self.cfg.always_on.root) if full else [],
             "output_dir": str(self.cfg.always_on.root),
+            "update": updates.status()["latest"] if updates.newer() else "",
         }

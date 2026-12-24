@@ -460,6 +460,8 @@ def main() -> None:
         for win in list(webview.windows):
             win.destroy()
 
+    state.on_quit = lambda: quit_app(icon, None)
+
     recording = lambda item: state._recording()          # noqa: E731
     idle = lambda item: not state._recording()          # noqa: E731
     paused = lambda: state._recorder_status().get("state") == "paused"  # noqa: E731
@@ -525,6 +527,8 @@ def main() -> None:
     ui["toolbar"].events.closing += keep_toolbar
     if not (cfg.deepgram_api_key or cfg.groq_api_key or cfg.always_on.privacy_mode):
         open_journal()                       # первый запуск: там экран ключей
+    from . import updates
+    threading.Thread(target=updates.watch, args=(state, stop), daemon=True, name="updates").start()
     threading.Thread(target=state.dictation.run, daemon=True, name="dictation-keys").start()
     threading.Thread(target=_updater, args=(state, icon, ui, stop), daemon=True).start()
     webview.start(icon=str(ROOT / "tools/launcher/app.ico"))                          # главный поток: окна до выхода

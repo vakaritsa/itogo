@@ -60,3 +60,45 @@ def test_foreign_folder_is_refused(tools, tmp_path):
     (tmp_path / "диплом.docx").write_text("чужое")
     assert _install(tools, tmp_path) == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json", "диплом.docx"]
+
+
+def test_update_waits_for_exit_and_opens_program_again(tools, tmp_path):
+    """/UPDATE: программа ещё работает → установщик ждёт, ставит поверх и открывает новую."""
+    import ctypes
+    import time
+
+    source = tmp_path / "app.cs"
+    source.write_text('class A { static void Main() { System.IO.File.WriteAllText(System.IO.Path.Combine('
+                      'System.AppDomain.CurrentDomain.BaseDirectory, "opened.txt"), "да"); } }', encoding="utf-8-sig")
+    program = tmp_path / "Itogo.exe"
+    subprocess.run([str(CSC), "/nologo", "/target:winexe", f"/out:{program}", str(source)], check=True, timeout=60)
+    payload = tmp_path / "payload.zip"
+    with zipfile.ZipFile(payload, "w") as z:
+        z.write(program, "Itogo.exe")
+        z.writestr("Uninstall.exe", "new")
+        z.writestr("transcriber/a.py", "new")
+    setup = tmp_path / "itg-u.exe"
+    subprocess.run([str(CSC), "/nologo", "/target:winexe", "/codepage:65001",
+                    f"/win32manifest:{ROOT / 'tools/installer/app.manifest'}", *[f"/reference:{r}.dll" for r in REFS],
+                    f"/resource:{payload},payload.zip", f"/out:{setup}", str(Path(tools[0]).parent / "Program.cs")],
+                   check=True, capture_output=True, timeout=60)
+    folder = tmp_path / "Моя папка" / "Itogo"
+    (folder / "transcriber").mkdir(parents=True)
+    for name in ("Itogo.exe", "Uninstall.exe", "transcriber/a.py"):
+        (folder / name).write_text("old")
+    (folder / "config.json").write_text("{}")
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, rf"Local\ItogoTest{os.getpid()}")
+    p = subprocess.Popen([str(setup), "/UPDATE", f"/D={folder}"])
+    try:
+        time.sleep(3)
+        assert (folder / "transcriber/a.py").read_text() == "old"         # ждёт
+        ctypes.windll.kernel32.CloseHandle(mutex)
+        assert p.wait(30) == 0
+    finally:
+        p.poll() is None and p.kill()
+    for _ in range(50):
+        if (folder / "opened.txt").exists():
+            break
+        time.sleep(.1)
+    assert (folder / "opened.txt").exists() and (folder / "transcriber/a.py").read_text() == "new"
+    assert (folder / "config.json").read_text() == "{}"

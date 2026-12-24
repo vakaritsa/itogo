@@ -16,7 +16,7 @@ from fastapi.templating import Jinja2Templates
 from .atomic import lock_for, write_text
 from .capture.recorder import KINDS
 from . import library_api
-from . import brand, history, keys, local_tools, sensitive, settings, share, vocab, voices, winshell
+from . import brand, history, keys, local_tools, sensitive, settings, share, updates, vocab, voices, winshell
 from .ai.enhance import raw_path
 from .privacy import enabled, is_private
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
@@ -612,6 +612,30 @@ def build_app(state) -> FastAPI:
         except local_tools.ToolError as e:
             raise HTTPException(409, str(e)) from e
         return local_tools.status(state.cfg)
+
+    # --- обновления ---
+    @app.get("/api/update")
+    def update_status():
+        return updates.status()
+
+    @app.post("/api/update/{action}")
+    def update_action(action: str):
+        try:
+            if action == "check":
+                return updates.check(state.cfg)
+            if action == "get":
+                updates.get(state.cfg)
+            elif action == "cancel":
+                updates.cancel()
+            elif action == "install":
+                updates.install(state)
+            elif action == "page":
+                winshell.open_url(updates.PAGE)
+            else:
+                raise HTTPException(404, "Нет такой команды")
+        except updates.UpdateError as e:
+            raise HTTPException(409, str(e)) from e
+        return updates.status()
 
     @app.post("/api/selfcheck")
     def self_check():
