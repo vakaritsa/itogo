@@ -35,7 +35,7 @@ def _fmt_duration(seconds: float) -> str:
 
 def render(lines: list[Line], started: datetime, duration_sec: float,
            source_app: str | None, engine: str, session: str = "",
-           *, queue_id: str | None = None) -> str:
+           *, queue_id: str | None = None, private: bool = False) -> str:
     mapping = labels(lines)
     order, seen = [], set()
     for ln in lines:
@@ -57,6 +57,7 @@ def render(lines: list[Line], started: datetime, duration_sec: float,
         f"engine: {engine}",
         *([f"session: {session}"] if session else []),
         *([f"queue_id: {queue_id}"] if queue_id else []),
+        *(["private: true"] if private else []),
         "---",
         "",
     ]
@@ -74,15 +75,19 @@ def _safe(part: str) -> str:
     return re.sub(r'[<>:"/\\|?*]', "-", part).strip()
 
 
+SOURCE_MAX = 80             # имя импортированного файла может не влезть в предел Windows
+
+
 def target_path(root: Path, started: datetime, source_app: str | None) -> Path:
     folder = Path(root) / started.strftime("%Y-%m")
     folder.mkdir(parents=True, exist_ok=True)
     stem = started.strftime("%Y-%m-%d %H-%M")
     if source_app:
-        stem = f"{stem} {_safe(source_app)}"
+        stem = f"{stem} {_safe(source_app)[:SOURCE_MAX].rstrip()}"
     p = folder / f"{stem}.md"
     n = 2
-    while p.exists():
+    # занятый исходник в _raw — чужой разговор: ИИ-обработка взяла бы текст из него
+    while p.exists() or (folder / "_raw" / p.name).exists():
         p = folder / f"{stem} ({n}).md"
         n += 1
     return p

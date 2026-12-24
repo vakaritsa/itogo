@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import shutil
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -19,6 +20,7 @@ from .cleanup import clean_segments, drop_echo, keep_voiced_segments
 from .config import load_config
 from .journal import parse_frontmatter
 from .merge import merge_tracks
+from .privacy import is_private, local_only
 from .store.obsidian import labels, render, target_path
 from .work_queue import (
     CLEANUP,
@@ -46,6 +48,11 @@ MIN_VOICED_SEC = 1.0
 # Звук компьютера в паузах — цифровой ноль, поэтому порог ниже, чем у
 # микрофона: тихий собеседник не должен попасть в «тишину».
 SYS_NOISE_FLOOR = 40.0
+# Временный звук лежит внутри записи: после обрыва процесса он не останется в %TEMP%
+# и удалится вместе с ней.
+WORK = ".work-"
+# Пока связи нет вовсе, повторы ничего не стоят, поэтому попытки не тратим.
+OFFLINE_BACKOFF_MIN = 15
 # Вырезать паузы есть смысл, когда звук станет заметно короче.
 PACK_GAIN = 0.95
 
@@ -65,6 +72,7 @@ def _put_away(session: Session, cfg, tries: int = 5) -> bool:
             path.unlink(missing_ok=True)
         except OSError as exc:
             log.info("не удалось очистить кэш записи %s: %s", session.dir.name, exc)
+    _drop_work(session)
     for i in range(tries):
         try:
             archive.mkdir(parents=True, exist_ok=True)
@@ -77,6 +85,11 @@ def _put_away(session: Session, cfg, tries: int = 5) -> bool:
             if i + 1 < tries:
                 time.sleep(0.3)
     return False
+
+
+def _drop_work(session: Session) -> None:
+    for left in session.dir.glob(f"{WORK}*"):
+        shutil.rmtree(left, ignore_errors=True)
 
 
 def prune_audio_archive(cfg, now: datetime | None = None) -> None:
@@ -176,8 +189,37 @@ def _read_track(cache: Path) -> tuple[list, str] | None:
         return None
 
 
-def _write_track(cache: Path, segments: list, engine: str) -> None:
-    write_json(cache, {"engine": engine, "segments": [_seg_to_dict(s) for s in segments]})
+def _write_track(cache: Path, segments: list, engine: str, **extra) -> None:
+    """Сохранить оплаченный ответ и только потом остановиться, если запись отменили."""
+    try:
+        write_json(cache, {"engine": engine, "segments": [_seg_to_dict(s) for s in segments],
+                           **extra})
+    finally:
+        cancellation.check()
+
+
+def _transcribe_diarized(wav: Path, name: str, session: Session, tmp: Path, cfg,
+                         diarized_fn, to_opus_fn) -> tuple[tuple | None, Path | None]:
+    """Текст со спикерами, один оплаченный запрос на запись. (ответ или None, Opus)."""
+    from .diarize import SpeakerTurn
+
+    cache = session.dir / f"{name}.diarized.track.json"
+    cached = _read_track(cache)
+    if cached is not None:
+        try:
+            turns = json.loads(cache.read_text(encoding="utf-8"))["turns"]
+            return (cached[0], [SpeakerTurn(*t) for t in turns], cached[1]), None
+        except (KeyError, TypeError) as exc:
+            log.warning("пропускаю повреждённый кэш %s: %s", cache, exc)
+    ogg = Path(to_opus_fn(wav, tmp / "sys.ogg"))
+    got = diarized_fn(ogg, cfg)
+    if got is None:
+        cancellation.check()
+    else:
+        segments, turns, engine = got
+        _write_track(cache, segments, engine,
+                     turns=[[t.start, t.end, t.speaker] for t in turns])
+    return got, ogg
 
 
 def _transcribe_track(wav: Path, name: str, session: Session, tmp: Path, cfg,
@@ -234,10 +276,14 @@ def _transcribe_speech(wav: Path, frames: list[float], session: Session, tmp: Pa
         plain.stt_prompt = ""
         plain.use_dictionary = False
         voiced = speechpack.packed_frames(frames, pieces)
-        for i, (a, b) in enumerate(speechpack.find_holes(segs, voiced)):
-            part = _cut_wav(packed, tmp / f"mic-hole{i}.wav", a, b)
+        for a, b in speechpack.find_holes(segs, voiced):
+            # имя по месту в дорожке: повтор обработки возьмёт готовый ответ из кэша
+            name = f"mic-hole-{round(a * 1000)}-{round(b * 1000)}"
+            part = _cut_wav(packed, tmp / f"{name}.wav", a, b)
             try:
-                found, _ = stt_fn(Path(to_opus_fn(part, tmp / f"mic-hole{i}.ogg")), plain)
+                found, _ = _transcribe_track(part, name, session, tmp, plain, stt_fn, to_opus_fn)
+            except cancellation.Cancelled:
+                raise
             except Exception as e:      # основной текст уже есть — не теряем его
                 log.warning("переспрос микрофона прерван: %s", e)
                 break
@@ -294,20 +340,25 @@ def _defer(session: Session, meta: dict, e: Exception, now: datetime | None = No
     from .stt.groq_client import GroqRateLimited
 
     now = now or datetime.now()
-    attempts = int(meta.get("attempts", 0))
+    attempts, offline = int(meta.get("attempts", 0)), int(meta.get("offline", 0))
     if isinstance(e, GroqRateLimited):
         when = now + timedelta(seconds=max(60.0, e.retry_after))
         error = f"Лимит бесплатного Groq — повторю в {when:%H:%M}"
     else:
-        attempts += 1
-        when = now + timedelta(minutes=min(MAX_BACKOFF_MIN, 2 ** (attempts - 1)))
+        if getattr(e, "sent", True):
+            attempts += 1
+            pause = min(MAX_BACKOFF_MIN, 2 ** (attempts - 1))
+        else:                              # запрос не ушёл: ждём сеть сколько нужно
+            offline += 1
+            pause = min(OFFLINE_BACKOFF_MIN, 2 ** min(offline - 1, 10))
+        when = now + timedelta(minutes=pause)
         # RuntimeError — наши собственные понятные сообщения
         error = str(e) if type(e) is RuntimeError else f"{type(e).__name__}: {e}"
         from .stt.groq_client import GroqUnavailable
         from .stt.deepgram_client import DeepgramUnavailable
         if isinstance(e, (GroqUnavailable, DeepgramUnavailable)) and str(e).startswith("нет связи"):
             error = f"Нет связи с облаком. Проверьте сеть и прокси. Повтор в {when:%H:%M}"
-    session.update_meta(state="failed", attempts=attempts, error=error,
+    session.update_meta(state="failed", attempts=attempts, offline=offline, error=error,
                         retry_at=when.isoformat(timespec="seconds"))
 
 
@@ -359,11 +410,11 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
                 refine_fn = partial(refine, cfg=cfg)
     diarize_fn = diarize_fn or _default_diarize
     to_opus_fn = to_opus_fn or to_opus
-    stt_fn = cancellation.guarded(stt_fn)
+    stt_fn = cancellation.guarded(stt_fn, after=False)
     diarize_fn = cancellation.guarded(diarize_fn)
     to_opus_fn = cancellation.guarded(to_opus_fn)
     if diarized_fn:
-        diarized_fn = cancellation.guarded(diarized_fn)
+        diarized_fn = cancellation.guarded(diarized_fn, after=False)
     if refine_fn:
         refine_fn = cancellation.guarded(refine_fn)
     scan_mic_frames = voiced_fn is None
@@ -376,7 +427,9 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
         own_wav, others_wav = None, session.mic_wav
     else:
         own_wav, others_wav = session.mic_wav, session.sys_wav
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+    _drop_work(session)
+    with tempfile.TemporaryDirectory(dir=session.dir, prefix=WORK,
+                                     ignore_cleanup_errors=True) as directory:
         tmp = Path(directory)
         mic_segments: list = []
         sys_segments: list = []
@@ -411,11 +464,12 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
             # долгие паузы не отправляем: меньше минут — меньше лимитов
             talk_wav, pieces = (_pack_talk(others_wav, talk_frames, tmp)
                                 if talk_frames is not None else (others_wav, None))
+            sys_name = "sys-speech" if pieces else "sys"
             sys_ogg = None
             diarized = None
             if diarized_fn is not None:
-                sys_ogg = Path(to_opus_fn(talk_wav, tmp / "sys.ogg"))
-                diarized = diarized_fn(sys_ogg, cfg)
+                diarized, sys_ogg = _transcribe_diarized(
+                    talk_wav, sys_name, session, tmp, cfg, diarized_fn, to_opus_fn)
             if diarized is not None:
                 sys_segments, sys_turns, eng = diarized
             else:
@@ -423,7 +477,7 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
                 rest = copy.copy(cfg)
                 rest.diarization_engine = "pyannote"
                 sys_segments, eng = _transcribe_track(
-                    talk_wav, "sys-speech" if pieces else "sys", session, tmp,
+                    talk_wav, sys_name, session, tmp,
                     rest, stt_fn, to_opus_fn, encoded=sys_ogg)
                 sys_turns = diarize_fn(talk_wav, cfg)
                 eng += "+pyannote" if sys_turns else ""
@@ -447,7 +501,8 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
     md = render(lines, started=started,
                 duration_sec=float(meta.get("duration_sec", 0.0)),
                 source_app=meta.get("source_app"), engine=engine,
-                session=session.dir.name, queue_id=meta.get("queue_id"))
+                session=session.dir.name, queue_id=meta.get("queue_id"),
+                private=bool(meta.get("private")))
     names, spans = labels(lines), {}
     for t in sys_turns:
         if t.speaker in names:
@@ -482,7 +537,10 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
                    if preferred is not None or queue_id is None else None)
             if out is None and result is None:
                 with cancellation.processing(session.dir):
-                    result = _recognize(session, cfg, meta, started, stt_fn, diarize_fn,
+                    run = local_only(cfg) if meta.get("private") else copy.copy(cfg)
+                    if meta.get("language") == "multi":
+                        run.language = "multi"
+                    result = _recognize(session, run, meta, started, stt_fn, diarize_fn,
                                         to_opus_fn, voiced_fn, diarized_fn, refine_fn)
                 # После фиксации результата распознавание уже закончено.
                 with queue_lock(session.dir) as publishing:
@@ -521,7 +579,8 @@ def process_session(session: Session, cfg, stt_fn=None, diarize_fn=None,
 def _enhance_quietly(path: Path, cfg) -> None:
     from .ai.enhance import ai_allowed, enhance_file, make_chat
 
-    if not ai_allowed(cfg) or parse_frontmatter(path.read_text(encoding="utf-8")).get("ai"):
+    text = path.read_text(encoding="utf-8")
+    if not ai_allowed(cfg) or is_private(text) or parse_frontmatter(text).get("ai"):
         return
     enhance_file(path, make_chat(cfg), vocab.ai_glossary(cfg), with_summary=cfg.ai_summary)
 

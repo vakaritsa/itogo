@@ -15,9 +15,9 @@ import re
 import unicodedata
 from pathlib import Path
 
-from .config import ROOT
+from .config import PROFILE
 
-STORE = ROOT / "dictionary.json"
+STORE = PROFILE / "dictionary.json"
 DEEPGRAM_MAX = 100          # предел Deepgram на число терминов
 DEEPGRAM_CHARS = 1500       # и на их общий объём (~500 токенов)
 PROMPT_CHARS = 400          # подсказка Whisper: кириллица ~2 знака на токен, предел 224
@@ -117,6 +117,35 @@ def parse_import(text: str) -> list[dict]:
     return out
 
 
+_NUMERAL = re.compile(r"(?<!\w)(?:\w*(?:надцат|десят)|сорок|девяност|ст[ао](?!\w)|двест|двухсот|трист|тр[её]хсот|\w+(?:сот|ста)(?!\w)"
+                      r"|тысяч|миллион|миллиард|од(?:ин|н)|дв(?:а|е|ух|ум)|тр(?:и|[её]х|[её]м)(?!\w)|четыр|пят[ьи]|шест[ьи]|сем[ьи](?!\w)"
+                      r"|вос[ье]м|девят|перв|втор|трет|четв[её]рт|пят[ыо]|шест[оы]|седьм)", re.I)
+
+
+def corrections(old: str, new: str) -> list[dict]:
+    """Что владелец поправил в диктовке: [{term, heard}] на его подтверждение.
+
+    Только замены в несколько слов. Числа и короткие слова не предлагаем: такая
+    замена испортила бы все следующие тексты.
+    """
+    from difflib import SequenceMatcher
+
+    from .figures import _spoken
+
+    a, b = (re.findall(r"[\w-]*\w", unicodedata.normalize("NFC", t)) for t in (old, new))
+    out = []
+    for tag, i, j, k, m in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        wrong, right = " ".join(a[i:j]), " ".join(b[k:m])
+        if tag != "replace" or j - i > 3 or m - k > 3 or _spoken(wrong) or _spoken(right) or _NUMERAL.search(wrong + " " + right) or len(right) < 2:
+            continue
+        if norm(wrong) == norm(right):           # поправили только регистр: «абк» → «АБК»
+            if right[1:] != right[1:].lower():
+                out.append({"term": right, "heard": []})
+        elif len(wrong) > 3:
+            out.append({"term": right, "heard": [wrong]})
+    return out
+
+
 # --- замены ---
 def _pattern(variant: str) -> str:
     """Вариант → регулярка: любой регистр, ё/е, любые пробелы между словами."""
@@ -147,6 +176,23 @@ class Replacer:
             return text
         text = unicodedata.normalize("NFC", text)
         return self._re.sub(lambda m: self._to.get(norm(m[0]), m[0]), text)
+
+
+def variants(query: str, entries: list[dict], limit: int = 12) -> list[str]:
+    """Тот же запрос с другими написаниями слова из словаря: «Айгерим» найдёт и «Айгирим»."""
+    out, seen = [query], {norm(query)}
+    for e in entries:
+        family = [e["term"], *e["heard"]]
+        for word in sorted(family, key=len, reverse=True):
+            found = re.compile(r"(?<!\w)" + _pattern(word) + r"(?!\w)", re.I)
+            if not found.search(query):
+                continue
+            for text in [found.sub(lambda _: other, q) for other in family for q in list(out)]:
+                if norm(text) not in seen and len(out) <= limit:
+                    seen.add(norm(text))
+                    out.append(text)
+            break
+    return out[1:]
 
 
 # --- подсказки ---

@@ -9,15 +9,16 @@ import subprocess
 import threading
 from urllib.parse import quote, urlsplit
 
-from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from .atomic import lock_for, write_text
 from .capture.recorder import KINDS
 from . import library_api
-from . import brand, keys, settings, share, vocab, voices, winshell
+from . import brand, keys, sensitive, settings, share, vocab, voices, winshell
 from .ai.enhance import raw_path
+from .privacy import enabled, is_private
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
                       rename_speaker, resolve_entry, set_title, speakers)
 
@@ -48,7 +49,8 @@ def build_app(state) -> FastAPI:
         intro, shown["intro"] = not shown["intro"], True
         return TEMPLATES.TemplateResponse(request, "panel.html",
                                           {"name": brand.NAME, "mark": brand.MARK,
-                                           "glass": glass, "intro": intro})
+                                           "glass": glass, "intro": intro,
+                                           "tour": "tour" not in str(getattr(state.cfg, "seen_hints", "")).split(",")})
 
     @app.get("/api/state")
     def api_state(full: bool = True):
@@ -145,7 +147,13 @@ def build_app(state) -> FastAPI:
 
     @app.post("/api/transcript/delete")
     def api_transcript_delete(body: dict = Body(default={})):
-        winshell.to_recycle_bin(_entry(body))
+        """Вместе с исходником без правок: в нём весь текст той же встречи."""
+        path = _entry(body)
+        with lock_for(path):
+            raw = raw_path(path)
+            if raw.exists():
+                winshell.to_recycle_bin(raw)
+            winshell.to_recycle_bin(path)
         return {"ok": True}
 
     @app.post("/api/transcript/rename_speaker")
@@ -184,6 +192,8 @@ def build_app(state) -> FastAPI:
         if not ai_allowed(state.cfg):
             raise HTTPException(400, "ИИ-обработка выключена, нет ключа Groq "
                                      "или включён приватный режим")
+        if is_private(path.read_text(encoding="utf-8")):
+            raise HTTPException(400, "Встреча записана в приватном режиме. Сначала разрешите её отправку.")
         threading.Thread(target=state.enhance, args=(path,), daemon=True).start()
         return {"ok": True}
 
@@ -305,8 +315,15 @@ def build_app(state) -> FastAPI:
         md = path.read_text(encoding="utf-8")
         parts = [p for p in share.PARTS if p in (body.get("parts") or [])]
         action = body.get("action", "text")
+        own = getattr(state.cfg, "share_words", "")
+        hide = sensitive.pattern(own) if body.get("hide") is True else None
+        # буфер помнит путь к файлу: другая версия не должна лечь на место скопированной
+        some = "" if parts == list(share.PARTS[:3]) else " — " + ", ".join(parts).lower() if parts else ""
+        stem = path.stem + some + (" (для отправки)" if hide else "")
         if action == "text":
-            return {"text": share.as_text(md, parts)}
+            d = share.collect(md, parts)
+            return {"text": share.as_text(md, parts, hide),
+                    "warnings": sensitive.find([("Участники", d["people"].split(", ")), *d["sections"]], d["title"], own)}
         try:
             if action == "mail":
                 title = share.collect(md, parts)["title"]
@@ -314,12 +331,12 @@ def build_app(state) -> FastAPI:
                 return {"ok": True}
             if action == "txt":
                 doc = share.write_txt(md, parts, state.cfg.always_on.root / "export"
-                                      / f"{path.stem}.txt")
+                                      / f"{stem}.txt", hide)
                 winshell.copy_file(doc)
                 return {"file": doc.name}
             if action in ("file", "reveal"):
                 doc = share.write_docx(md, parts, state.cfg.always_on.root / "export"
-                                       / f"{path.stem}.docx")
+                                       / f"{stem}.docx", hide)
                 (winshell.copy_file if action == "file" else winshell.reveal)(doc)
                 return {"file": doc.name}
         except PermissionError as e:
@@ -359,6 +376,13 @@ def build_app(state) -> FastAPI:
         out["added"] = len(out["entries"]) - before
         return out
 
+    @app.post("/api/dictionary/corrections")
+    def api_dictionary_corrections(body: dict = Body(default={})):
+        old, new = body.get("old"), body.get("new")
+        if not isinstance(old, str) or not isinstance(new, str) or max(len(old), len(new)) > 5000:
+            raise HTTPException(400, "нужны два текста до 5000 знаков")
+        return {"pairs": vocab.corrections(old, new)}
+
     @app.post("/api/open_folder")
     def api_open_folder():
         root = state.cfg.always_on.root
@@ -367,12 +391,13 @@ def build_app(state) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/import")
-    def api_import(file: UploadFile = File(...)):
+    def api_import(file: UploadFile = File(...), private: bool = Form(False)):
         """Готовый аудиофайл — в очередь на расшифровку."""
         import tempfile
 
         from .importer import import_file
 
+        private = private or enabled(state.cfg)      # режим могли выключить, пока файл копировался
         name = Path(file.filename or "запись").name
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / ("audio" + Path(name).suffix)
@@ -381,7 +406,8 @@ def build_app(state) -> FastAPI:
                     f.write(chunk)
             try:
                 session = import_file(src, state.cfg.always_on.pending_dir,
-                                      title=Path(name).stem)
+                                      title=Path(name).stem,
+                                      private=private or enabled(state.cfg))
             except RuntimeError as e:
                 raise HTTPException(400, str(e)) from e
         return {"ok": True, "session": session.dir.name}
@@ -402,6 +428,39 @@ def build_app(state) -> FastAPI:
     @app.post("/api/intake/retry")
     def api_intake_retry(body: dict = Body(default={})):
         return {"ok": state.retry_intake(str((body or {}).get("name", "")))}
+
+    @app.get("/api/transcript/translation")
+    def api_translation(rel: str):
+        """Перевод английских реплик на этом компьютере. Файл встречи не меняется."""
+        from . import offline_mt
+        from .ai.enhance import parse
+
+        if not offline_mt.installed():
+            raise HTTPException(400, "Сначала скачайте модель перевода: Настройки, «Живой перевод с английского».")
+        turns = parse(_entry({"rel": rel}).read_text(encoding="utf-8"))[1]
+        english = [i for i, t in enumerate(turns) if offline_mt.is_english(t.text)]
+        done = offline_mt.translate([turns[i].text for i in english],
+                                    offline_mt.parse_terms(state.cfg.live_terms)) if english else []
+        return {"turns": dict(zip(map(str, english), done))}
+
+    @app.post("/api/intake/allow_cloud")
+    def api_intake_allow(body: dict = Body(default={})):
+        return {"ok": state.allow_intake(str((body or {}).get("name", "")))}
+
+    @app.post("/api/transcript/allow_cloud")
+    def api_transcript_allow(body: dict = Body(default={})):
+        from .atomic import lock_for, write_text
+        from .privacy import allow_cloud
+
+        path = _entry(body)
+        with lock_for(path):
+            md = path.read_text(encoding="utf-8")
+            session = parse_frontmatter(md).get("session", "")
+            if not session or session != str(body.get("session", "")):
+                raise HTTPException(409, "Файл уже занят другой встречей. Откройте её заново.")
+            write_text(path, allow_cloud(md))
+        threading.Thread(target=state.enhance, args=(path,), daemon=True).start()
+        return {"ok": True}
 
     @app.post("/api/intake/delete")
     def api_intake_delete(body: dict = Body(default={})):
@@ -437,9 +496,120 @@ def build_app(state) -> FastAPI:
         state.toolbar_close()
         return {"ok": True}
 
+    @app.post("/api/toolbar/expand")
+    def api_toolbar_expand():
+        state.toolbar_expand()
+        return {"ok": True}
+
+    @app.post("/api/toolbar/drag")
+    def api_toolbar_drag(body: dict = Body(default={})):
+        """Мышь потянула кружок. Дальше окно само идёт за курсором, пока кнопка нажата."""
+        dx, dy = body.get("dx"), body.get("dy")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 500 for v in (dx, dy)):
+            raise HTTPException(400, "Непонятное место")
+        state.toolbar_drag = (float(dx), float(dy))
+        return {"ok": True}
+
+    @app.post("/api/toolbar/fold")
+    def api_toolbar_fold():
+        state.toolbar_fold()
+        return {"ok": True}
+
     @app.post("/api/show_toolbar")
     def api_show_toolbar():
         state.show_toolbar()
+        return {"ok": True}
+
+    @app.get("/api/dictation/history")
+    def dictation_history():
+        d = state.dictation
+        return {"items": list(d.history) if d else [], "last": d.recent() if d else ""}
+
+    @app.post("/api/dictation/history/clear")
+    def dictation_history_clear():
+        if state.dictation:
+            state.dictation.history.clear()
+        return {"ok": True}
+
+    # --- живой перевод ---
+    @app.get("/live", response_class=HTMLResponse)
+    def live_page(request: Request):
+        return TEMPLATES.TemplateResponse(request, "live.html", {})
+
+    @app.get("/api/live")
+    def live_status(after: int = 0):
+        return state.live_status(after)
+
+    @app.get("/api/translator")
+    def translator_status():
+        from . import offline_mt
+
+        return offline_mt.status()
+
+    @app.post("/api/translator/download")
+    def translator_download():
+        from . import offline_mt
+
+        offline_mt.download(state.cfg)
+        return offline_mt.status()
+
+    @app.post("/api/live/reply")
+    def live_reply(body: dict = Body(default={})):
+        """Ответ собеседнику: русская фраза → английская. Уходит только она, без разговора."""
+        from . import english
+        from .ai.llm import LLMError
+        from .privacy import CloudBlocked, enabled
+
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, "Напишите ответ по-русски")
+        if len(text) > english.MAX_CHARS:
+            raise HTTPException(400, f"Слишком длинно, можно до {english.MAX_CHARS} знаков")
+        if not state.cfg.groq_api_key or enabled(state.cfg):
+            raise HTTPException(400, "Ответ переводит Groq: нужен ключ и выключенный приватный режим")
+        try:
+            ready = english.translate(text, state.cfg)
+        except CloudBlocked as e:
+            raise HTTPException(400, "Включён приватный режим") from e
+        except (LLMError, ValueError) as e:
+            raise HTTPException(503, "Groq не ответил или лимит исчерпан. Попробуйте ещё раз") from e
+        return {"text": ready, "check": not english.numbers_kept(text, ready)}
+
+    @app.post("/api/live/gist")
+    def live_gist():
+        """Что просит собеседник. Уходят его последние реплики, один запрос по кнопке."""
+        from . import gist
+        from .ai.llm import LLMError
+        from .privacy import CloudBlocked, enabled
+
+        live = state.live
+        if live is None or not live.lines:
+            raise HTTPException(400, "Собеседник ещё ничего не сказал")
+        if not state.cfg.groq_api_key or enabled(state.cfg):
+            raise HTTPException(400, "Нужен ключ Groq и выключенный приватный режим")
+        with live.lock:
+            lines = list(live.lines)
+        try:
+            return {"items": gist.wants(lines, state.cfg, live.clock() - live.started)}
+        except CloudBlocked as e:
+            raise HTTPException(400, "Включён приватный режим") from e
+        except LLMError as e:
+            raise HTTPException(503, "Groq не ответил или лимит исчерпан. Попробуйте ещё раз") from e
+
+    @app.post("/api/live/{action}")
+    def live_action(action: str):
+        from .live import LiveError
+
+        starts = {"open": state.on_open_live, "start": state.live_start}
+        if starts.get(action) is not None:
+            try:
+                starts[action]()
+            except LiveError as exc:
+                raise HTTPException(400, str(exc))
+        elif action == "stop":
+            state.live_stop()
+        else:
+            raise HTTPException(404, "Нет такого действия")
         return {"ok": True}
 
     @app.post("/api/open_journal")

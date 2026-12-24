@@ -4,6 +4,7 @@ from __future__ import annotations
 from . import keys, voices, winshell
 from .cloud import validate_proxy
 from .config import save_config
+from .hotkeys import HotkeyError, chosen, parse
 
 # имя → (где лежит, тип, проверка)
 FIELDS = {
@@ -13,14 +14,25 @@ FIELDS = {
     "auto_record_calls": ("always_on", bool, None),
     "privacy_mode": ("always_on", bool, None),
     "toolbar_mode": ("always_on", str, ("auto", "always")),
+    "toolbar_fold": ("always_on", str, ("fast", "slow", "never")),
     "manual_silence_stop_min": ("always_on", int, range(1, 241)),
     "silence_ask_min": ("always_on", int, range(0, 241)),
     "diarization_engine": ("root", str, ("deepgram", "pyannote")),
     "dictation_cleanup": ("root", bool, None),
     "dictation_auto_insert": ("root", bool, None),
+    "dictation_format": ("root", bool, None),
+    "language": ("root", str, ("ru", "multi")),
+    "live_terms": ("root", str, None),
+    "dictation_hotkey": ("root", str, None),
+    "dictation_edit_hotkey": ("root", str, None),
+    "dictation_english_hotkey": ("root", str, None),
+    "dictation_phrases": ("root", str, None),
+    "share_words": ("root", str, None),
+    "dictation_history": ("root", bool, None),
     "ai_enabled": ("root", bool, None),
     "ai_summary": ("root", bool, None),
     "voice_names": ("root", bool, None),
+    "seen_hints": ("root", str, None),
 }
 
 
@@ -49,6 +61,11 @@ def read(state, autostart_fn=None) -> dict:
         out["autostart"] = None
     from . import __version__
     out["version"] = __version__
+    edit = getattr(state.cfg, "dictation_edit_hotkey", "")
+    out["edit_hotkey_label"] = chosen(edit).label if edit else "Выключено"
+    english = getattr(state.cfg, "dictation_english_hotkey", "")
+    out["english_hotkey_label"] = chosen(english).label if english else "Выключено"
+    out["hotkey_label"] = chosen(getattr(state.cfg, "dictation_hotkey", "")).label
     out["output_dir"] = str(ao.root)
     out["keys"] = keys.public(state.cfg)
     out["voices"] = voices.known()
@@ -66,6 +83,17 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
             changes = {**changes, "cloud_proxy": validate_proxy(changes["cloud_proxy"])}
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
+    hotkeys = ("dictation_hotkey", "dictation_edit_hotkey", "dictation_english_hotkey")
+    for name in hotkeys:
+        if name not in changes or name != "dictation_hotkey" and changes[name] == "":
+            continue
+        try:
+            value = parse(changes[name]).name
+        except HotkeyError as exc:
+            raise SettingsError(str(exc)) from exc
+        if value in [changes.get(other, getattr(state.cfg, other, "")) for other in hotkeys if other != name]:
+            raise SettingsError("Это сочетание уже занято другой командой диктовки.")
+        changes = {**changes, name: value}
     for name, value in changes.items():
         if name == "autostart":
             continue
@@ -82,14 +110,27 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
         if allowed is not None and value not in allowed:
             raise SettingsError(f"{name}: недопустимое значение {value!r}")
 
+    if "seen_hints" in changes:              # только дополняется: два окна не затрут отметки друг друга
+        seen = f"{getattr(state.cfg, 'seen_hints', '')},{changes['seen_hints']}".split(",")
+        changes = {**changes, "seen_hints": ",".join(sorted({x for x in seen if x in ("tour", "dict")}))}
+    if changes.get("privacy_mode") and hasattr(state.recorder, "mark_private"):
+        state.recorder.mark_private()        # до переключения: запись могут закрыть прямо сейчас
     for name, value in changes.items():
         if name == "autostart":
             continue
         setattr(_target(state, name), name, value)
     if changes.get("privacy_mode") and getattr(state, "dictation", None):
         state.dictation.protect()
+    if changes.get("privacy_mode"):
+        state.live_close()
+    if changes.get("dictation_history") is False and getattr(state, "dictation", None):
+        state.dictation.history.clear()
     rec = state.recorder
     if rec is not None:
+        if changes.get("privacy_mode") and hasattr(rec, "mark_private"):
+            rec.mark_private()               # и после: могла открыться новая
+        if changes.get("privacy_mode") is False and hasattr(rec, "forget_padding"):
+            rec.forget_padding()
         if "auto_record" in changes:
             rec.set_auto(changes["auto_record"])
         if "manual_silence_stop_min" in changes:

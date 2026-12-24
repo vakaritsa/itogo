@@ -1,7 +1,7 @@
 ﻿# Собирает dist\ItogoSetup.exe — установщик для других людей.
 # Личные настройки и записи в сборку не входят.
 #   pwsh -File tools\installer\build.ps1 [-Work D:\itogo-build]
-param([string]$Work = (Join-Path $env:TEMP 'itogo-build'))
+param([string]$Work = (Join-Path $env:TEMP 'itogo-build'), [string]$Dist)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $here '..\..')).Path
@@ -61,7 +61,7 @@ Invoke-Checked { & $csc @opt @ref "/out:$(Join-Path $app 'Uninstall.exe')" (Join
 $zip = Join-Path $Work 'payload.zip'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($app, $zip, [IO.Compression.CompressionLevel]::SmallestSize, $false)
-$dist = Join-Path $root 'dist'
+if (!$Dist) { $Dist = Join-Path $root 'dist' }
 New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist 'ItogoSetup.exe'
 Invoke-Checked { & $csc @opt @ref "/resource:$zip,payload.zip" "/out:$out" (Join-Path $here 'Setup.cs') }

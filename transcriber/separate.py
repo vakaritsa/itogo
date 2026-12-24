@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import wave
@@ -190,6 +191,7 @@ def refine(wav: Path, turns: list[SpeakerTurn], segments: list, tmp: Path, *,
         r = subprocess.run([str(exe if exe.exists() else sys.executable), "-m",
                             "transcriber.separate", str(wav), str(job), str(checkpoint)],
                            cwd=ROOT, capture_output=True, timeout=1800,
+                           env={**os.environ, "HF_HUB_OFFLINE": "1"},   # модель уже на диске
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode:
             raise RuntimeError(r.stderr.decode("utf-8", "replace")[-300:])

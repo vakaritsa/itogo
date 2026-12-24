@@ -6,12 +6,15 @@ from pathlib import Path
 
 from .capture.session import META, Session
 from .journal import list_entries
+from .privacy import is_private
 
 
-COLLAPSE_SEC = 12        # столько без мыши — и панелька съезжает в точку
+COLLAPSE_SEC = 12        # столько ждёт новое событие, пока его не заметили
+FOLD_SEC = {"fast": 3, "slow": 12, "never": None}     # после мыши и ручного открытия
 RETRY_AI_SEC = 1800       # лимит бесплатного Groq восстанавливается постепенно
+RETRY_AI_MAX_SEC = 86400  # пауза удваивается: безнадёжный кусок не должен есть лимит вечно
 DONE_SEC = 600           # столько висит «Итог готов», если его не тронули
-HOVER_SEC = 0.2          # мышь задержалась на точке, а не пролетела мимо
+HOVER_SEC = 0.15         # мышь задержалась на точке, а не пролетела мимо
 HEARD_SEC = 30           # созвон живой: в эти секунды говорили обе стороны
 
 
@@ -23,6 +26,9 @@ class AppState:
         self.watcher = watcher            # MeetingWatcher или None
         self.detect_fn = detect_fn        # () -> название созвона или None
         self.on_open_journal = None       # ставит супервизор: открыть окно журнала
+        self.on_open_live = None          # открыть окно живого перевода
+        self.live = None                  # LiveTranslation, пока включён перевод
+        self._live_run = 0
         self.on_show_toolbar = None       # показать панельку (повторный запуск)
         self.detect_enabled = True        # выключается в настройках на лету
         self._processing: str | None = None
@@ -31,6 +37,7 @@ class AppState:
         self._renamed: dict[str, str] = {}     # файл получил название: было → стало
         self._auto_named: dict[str, dict] = {}  # rel → {«Спикер 1»: «Михаил»}
         self._ai_next: dict[str, float] = {}    # rel → когда повторить ИИ
+        self._ai_tries: dict[str, int] = {}     # rel → сколько повторов не помогли
         self._done: dict | None = None         # готовая встреча: rel, title, at
         self._focus: str | None = None         # что открыть в журнале
         self._meeting = {"app": None, "prompt": None}
@@ -43,10 +50,61 @@ class AppState:
         self._toolbar_event: str | None = None
         self._toolbar_touched: float | None = None
         self._toolbar_hover_since: float | None = None
+        self._toolbar_fresh = True                    # программу только что запустили
+        self.toolbar_drag: tuple[float, float] | None = None     # кружок потянули: где он под мышью
+        self._toolbar_hand = False                    # открыли сами или уже заметили мышью
+        self._toolbar_muted: str | None = None        # сбой звука, при котором панельку свернули сами
+        self._toolbar_back: bool | None = None        # была ли точкой до диктовки или сбоя
 
     def set_processing(self, name: str | None) -> None:
         with self._lock:
             self._processing = name
+
+    # --- живой перевод ---
+    def live_start(self) -> None:
+        """Включить перевод созвона. LiveError — чего не хватает."""
+        from .live import LiveError, LiveTranslation
+
+        if self.recorder is None:
+            raise LiveError("Звук ещё не подключён. Попробуйте через несколько секунд.")
+        if getattr(self.recorder, "recording_private", bool)():
+            raise LiveError("Идёт приватная запись, её звук никуда не отправляется. "
+                            "Живой перевод можно включить после неё.")
+        with self._lock:
+            if self.live is not None and not self.live.stopped.is_set():
+                return
+            fresh = LiveTranslation(self.cfg)
+            fresh.start()
+            self.live, self._live_run = fresh, self._live_run + 1
+            self.recorder.listener = fresh.feed
+        if hasattr(self.recorder, "mark_foreign"):
+            self.recorder.mark_foreign()
+
+    def live_stop(self) -> None:
+        with self._lock:
+            if self.recorder is not None:
+                self.recorder.listener = None
+            if self.live is not None:
+                self.live.stop()
+
+    def live_close(self) -> None:
+        """Окно закрыто или включён приватный режим: текст тоже забываем."""
+        self.live_stop()
+        with self._lock:
+            closed, self.live = self.live, None
+        if closed is not None and closed.local:
+            from .offline_mt import release
+
+            release()                    # модель занимает сотни мегабайт
+
+    def live_status(self, after: int = 0) -> dict:
+        with self._lock:
+            live, run = self.live, self._live_run
+        if live is None:
+            return {"on": False, "run": run, "lines": [], "interim": "", "interim_ru": "",
+                    "local": False, "error": "",
+                    "notice": "", "minutes": 0}
+        return {"on": not live.stopped.is_set(), "run": run, **live.snapshot(after)}
 
     # --- команды управления ---
     def pause(self) -> None:
@@ -103,9 +161,13 @@ class AppState:
             self.on_show_toolbar()
 
     # --- ИИ-обработка ---
+    def _ai_delay(self, rel: str) -> int:
+        return min(RETRY_AI_SEC * 2 ** min(self._ai_tries.get(rel, 0), 10), RETRY_AI_MAX_SEC)
+
     def enhance(self, path: Path, enhance_fn=None, chat_fn=None) -> bool:
         """Грамотный текст и итоги для готового транскрипта. Ошибки — в журнал."""
         import logging
+        import time
 
         from .ai.enhance import ai_allowed, enhance_file, make_chat
 
@@ -113,6 +175,11 @@ class AppState:
         root = Path(self.cfg.always_on.root).resolve()
         rel = path.resolve().relative_to(root).as_posix()
         if enhance_fn is None and not ai_allowed(self.cfg):
+            return False
+        try:
+            if is_private(path.read_text(encoding="utf-8")):
+                return False
+        except FileNotFoundError:            # удалили или переименовали, пока ждали очереди
             return False
         with self._lock:
             if rel in self._enhancing:
@@ -133,13 +200,18 @@ class AppState:
                     self._renamed[rel] = new_rel
             else:
                 new_rel = rel
-            if res.get("failed_chunks"):
-                import time
-
-                with self._lock:
-                    self._ai_errors[new_rel] = "ИИ обработал часть записи. Повторю через полчаса."
-                    self._ai_next[new_rel] = time.monotonic() + RETRY_AI_SEC
+            with self._lock:
+                tries = self._ai_tries.pop(rel, 0)
+                if res.get("failed_chunks"):
+                    self._ai_tries[new_rel] = tries
+                    delay = self._ai_delay(new_rel)
+                    when = "полчаса" if delay < 3600 else f"{delay // 3600} ч"
+                    self._ai_errors[new_rel] = f"ИИ обработал часть записи. Повторю через {when}."
+                    self._ai_next[new_rel] = time.monotonic() + delay
             return True
+        except FileNotFoundError:
+            logging.info("ИИ-обработка остановлена: транскрипт удалён или перемещён")
+            return False
         except Exception as e:
             logging.exception("ИИ-обработка %s", rel)
             with self._lock:
@@ -154,17 +226,26 @@ class AppState:
         """Транскрипт записан: голоса, ИИ-обработка, серия, сообщение на панельке."""
         import time
 
+        from .work_queue import find_transcript
+
         from . import series
         from .journal import parse_frontmatter
 
         root = Path(self.cfg.always_on.root).resolve()
         path = Path(path)
         first = path.resolve().relative_to(root).as_posix()
+        origin = parse_frontmatter(path.read_text(encoding="utf-8"))
         named = self.name_voices(path, analyze_fn)   # имена до ИИ: итоги пишутся по ним
         if not parse_frontmatter(path.read_text(encoding="utf-8")).get("ai"):
             self.enhance(path)
         with self._lock:
             rel = self._renamed.get(first, first)
+        if not (root / rel).is_file():           # пока считали, переименовали или удалили
+            found = origin.get("session") and find_transcript(
+                path.parent, origin["session"], origin.get("queue_id"))
+            if found:
+                self.finish(found, analyze_fn)   # готовые этапы повторно не считаются
+            return
         try:
             new = series.after_meeting(root / rel, root)
             new_rel = new.resolve().relative_to(root).as_posix()
@@ -231,7 +312,9 @@ class AppState:
         for e in ai_pending(root):
             if not e.get("ai_todo") or now < self._ai_next.get(e["rel"], 0):
                 continue
-            self._ai_next[e["rel"]] = now + RETRY_AI_SEC
+            with self._lock:
+                self._ai_next[e["rel"]] = now + self._ai_delay(e["rel"])
+                self._ai_tries[e["rel"]] = self._ai_tries.get(e["rel"], 0) + 1
             if self.enhance(root / e["rel"], enhance_fn=enhance_fn):
                 done += 1
         return done
@@ -264,6 +347,15 @@ class AppState:
         if not name or name != d.name or d.parent != pending or not (d / META).exists():
             return None
         return Session(dir=d)
+
+    def allow_intake(self, name: str) -> bool:
+        """Владелец разрешил отправить в облако именно эту запись."""
+        s = self._pending_session(name)
+        if s is None or not s.read_meta().get("private"):
+            return False
+        s.update_meta(private=False)
+        self.retry_intake(name)
+        return True
 
     def cancel_intake(self, name: str) -> bool:
         from .cancellation import MARKER
@@ -300,7 +392,7 @@ class AppState:
             with self._lock:
                 if self._processing == name:
                     return False
-            s.update_meta(state="ready", attempts=0, error=None, retry_at=None)
+            s.update_meta(state="ready", attempts=0, offline=0, error=None, retry_at=None)
             if held:
                 (s.dir / MARKER).unlink()
             return True
@@ -346,6 +438,7 @@ class AppState:
         """Клик по иконке трея или повторный запуск: показать и держать."""
         self._toolbar_pinned = True
         self._toolbar_closed = False
+        self._toolbar_hidden_for = None
         self._toolbar_dot = False
         self._toolbar_touched = None          # отсчёт до точки — заново
 
@@ -364,34 +457,67 @@ class AppState:
         mode = getattr(self.cfg.always_on, "toolbar_mode", "auto")
         return mode == "always" and not self._toolbar_closed
 
-    def toolbar_view(self, hover: bool, now: float) -> str:
-        """full — панелька, dot — свёрнута в точку, hidden — не видна.
+    def toolbar_expand(self) -> None:
+        """Нажали на точку."""
+        self._toolbar_fresh = False
+        self._toolbar_dot, self._toolbar_touched, self._toolbar_back = False, None, None
 
-        Сворачивается любая панелька, которой не касались. Новое событие, мышь
-        на точке или пропавший звук разворачивают обратно.
+    def toolbar_fold(self) -> None:
+        """Стрелка на панельке: свернуть сразу."""
+        self._toolbar_dot, self._toolbar_hover_since, self._toolbar_back = True, None, None
+        self._toolbar_muted = self._sound_fault()     # об этом сбое уже знают
+
+    def _sound_fault(self) -> str | None:
+        rec = self._recorder_status()
+        return rec.get("device_error") or rec.get("audio_warning") or None
+
+    def toolbar_view(self, hover: bool, now: float) -> str:
+        """full — панелька, dot — точка, peek — точка со стрелкой под мышью, hidden — не видна.
+
+        Мышь точку не разворачивает, только показывает стрелку: раскрывает нажатие.
+        Сама панелька раскрывается от нового события, диктовки и пропавшего звука.
+        Диктовка кончилась — вид возвращается к тому, каким был.
         """
         if not self.toolbar_visible():
-            self._toolbar_dot, self._toolbar_event = False, None
+            self._toolbar_dot, self._toolbar_event, self._toolbar_back = False, None, None
             return "hidden"
         event = self._toolbar_reason()
-        rec = self._recorder_status()
-        fault = bool(rec.get("device_error") or rec.get("audio_warning"))
-        if fault or (event or "").startswith("dictation:") or event != self._toolbar_event or (
-                self._toolbar_touched is None):
-            self._toolbar_event, self._toolbar_touched = event, now
+        fault = self._sound_fault()
+        if fault is None:
+            self._toolbar_muted = None
+        if (fault and fault != self._toolbar_muted) or (event or "").startswith("dictation:"):
+            if self._toolbar_back is None:
+                self._toolbar_back = self._toolbar_dot
             self._toolbar_dot, self._toolbar_hover_since = False, None
-        elif self._toolbar_dot:
+            return "full"
+        if self._toolbar_back is not None:
+            self._toolbar_dot, self._toolbar_back = self._toolbar_back, None
+            if self._toolbar_touched is not None:
+                self._toolbar_touched = now
+        old, self._toolbar_event = self._toolbar_event, event
+        fresh, self._toolbar_fresh = self._toolbar_fresh, False
+        if fresh and event is None and not self._toolbar_pinned:
+            self._toolbar_dot, self._toolbar_touched = True, now     # после запуска — сразу кружком
+        if self._toolbar_touched is None:                     # открыли сами
+            self._toolbar_dot, self._toolbar_touched, self._toolbar_hand = False, now, event == old
+        elif event is not None and event != old and not (
+                old and event == old.replace("quiet:", "rec:", 1)):       # та же запись, вопрос снят
+            self._toolbar_dot, self._toolbar_touched, self._toolbar_hand = False, now, False
+        if self._toolbar_dot:
             if not hover:
                 self._toolbar_hover_since = None
             elif self._toolbar_hover_since is None:
                 self._toolbar_hover_since = now
             elif now - self._toolbar_hover_since >= HOVER_SEC:
-                self._toolbar_dot, self._toolbar_touched = False, now
-        elif hover:
-            self._toolbar_touched = now
-        elif now - self._toolbar_touched >= COLLAPSE_SEC:
+                return "peek"
+            return "dot"
+        fold = FOLD_SEC.get(getattr(self.cfg.always_on, "toolbar_fold", "fast"), 3)
+        if hover:
+            self._toolbar_touched, self._toolbar_hand = now, True
+        elif fold is not None and now - self._toolbar_touched >= (fold if self._toolbar_hand else COLLAPSE_SEC):
             self._toolbar_dot, self._toolbar_hover_since = True, None
-        return "dot" if self._toolbar_dot else "full"
+            return "dot"
+        return "full"
 
     @property
     def toolbar_is_dot(self) -> bool:
@@ -408,6 +534,8 @@ class AppState:
         """Опрос детектора: обновить предложение, закончить запись после созвона."""
         if self.watcher is None or self.detect_fn is None:
             return
+        if not self.detect_enabled:
+            self.watcher.release()
         meeting = self.detect_fn() if self.detect_enabled else None
         recording = self._recording()
         if meeting and recording and hasattr(self.recorder, "name_source"):
@@ -495,6 +623,7 @@ class AppState:
                 "attempts": meta.get("attempts", 0),
                 "error": meta.get("error"),
                 "retry_at": meta.get("retry_at"),
+                "private": bool(meta.get("private")),
             })
         return out
 

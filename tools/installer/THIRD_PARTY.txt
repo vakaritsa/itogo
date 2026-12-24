@@ -3,4 +3,7 @@ Itogo включает сторонние программы под их соб�
 FFmpeg — GPL v3. Исходный код: https://ffmpeg.org/download.html
   Сборка из пакета imageio-ffmpeg: https://github.com/imageio/imageio-ffmpeg
 Python — PSF License. https://www.python.org
+CTranslate2 и SentencePiece — MIT и Apache 2.0.
+Модель перевода английский → русский скачивается отдельно: Argos Translate,
+  данные OPUS (https://opus.nlpl.eu) и Wiktionary. https://www.argosopentech.com
 Лицензии библиотек Python лежат в python\Lib\site-packages\*.dist-info.

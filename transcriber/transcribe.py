@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .cancellation import check
 from .config import Config
-from .privacy import enabled
+from .privacy import enabled, offline_models
 
 
 @dataclass
@@ -44,7 +45,8 @@ def _get_model(cfg: Config):
 
             try:
                 if not Path(model).is_dir():
-                    model = download_model(model, local_files_only=True)
+                    with offline_models():
+                        model = download_model(model, local_files_only=True)
                 if not (Path(model) / "tokenizer.json").is_file():
                     raise FileNotFoundError("tokenizer.json")
             except FileNotFoundError as e:
@@ -65,7 +67,7 @@ def transcribe(
     model = _get_model(cfg)
     segments_iter, info = model.transcribe(
         str(wav),
-        language=cfg.language,
+        language=None if cfg.language == "multi" else cfg.language,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         beam_size=5,
@@ -75,6 +77,7 @@ def transcribe(
     total = float(getattr(info, "duration", 0.0)) or 0.0
     out: list[Segment] = []
     for seg in segments_iter:
+        check()                    # на CPU это часы: отмена не должна ждать конца файла
         words = [Word(start=w.start, end=w.end, text=w.word.strip())
                  for w in (seg.words or []) if w.word.strip()]
         out.append(Segment(start=seg.start, end=seg.end, text=seg.text.strip(),

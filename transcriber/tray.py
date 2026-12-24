@@ -68,6 +68,7 @@ def _recorder_thread(state: AppState, stop: threading.Event) -> None:
                    auto=cfg.auto_record,
                    manual_silence_stop_sec=cfg.manual_silence_stop_min * 60,
                    silence_ask_sec=cfg.silence_ask_min * 60)
+    rec.private_fn = lambda: cfg.privacy_mode
     state.recorder = rec
 
     def open_source():
@@ -107,6 +108,8 @@ def _worker_thread(state: AppState, stop: threading.Event) -> None:
 
     while not stop.is_set():
         try:
+            if state.recorder is not None:
+                state.recorder.finish_unsaved()
             prune_audio_archive(state.cfg)
             finish_completed(state.cfg, state.finish)
             for s in sessions_to_work(state.cfg.always_on.pending_dir):
@@ -221,6 +224,12 @@ def _updater(state: AppState, icon: pystray.Icon, ui: dict,
 
     from .toolbar_window import ToolbarWindow
 
+    def keep_place(text: str) -> None:
+        from .config import save_config
+
+        state.cfg.always_on.toolbar_place = text
+        save_config(state.cfg)
+
     last_icon, last_h, view, frame = None, BAR_H, None, None
     while not stop.is_set():
         try:
@@ -239,10 +248,17 @@ def _updater(state: AppState, icon: pystray.Icon, ui: dict,
                     bar.resize(TOOLBAR_W, h, fix_point=FixPoint.SOUTH | FixPoint.EAST)
                     last_h = h
                     if frame is not None:
+                        frame.place()
                         frame.mask()             # маска считается от размера окна
                 if frame is None and bar.native is not None:
-                    frame = ToolbarWindow(bar)
+                    frame = ToolbarWindow(bar, state.cfg.always_on.toolbar_place, keep_place)
                 if frame is not None:
+                    grip, state.toolbar_drag = state.toolbar_drag, None
+                    if grip and view in ("dot", "peek"):
+                        frame.drag(grip, stop)
+                        view = frame.view
+                    if view == "full":
+                        frame.follow()
                     new = state.toolbar_view(view != "hidden" and frame.hovered(),
                                              time.monotonic())
                     if new != view:
@@ -322,14 +338,23 @@ def main() -> None:
 
     from .capture.session import recover_orphans
 
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except (OSError, ValueError, TypeError, AttributeError):
+        import ctypes
+
+        logging.exception("Не удалось открыть профиль Itogo")
+        ctypes.windll.user32.MessageBoxW(
+            None, "Не удалось открыть настройки Itogo. Проверьте файлы JSON в старой папке "
+            "и в %LOCALAPPDATA%\\Itogo\\profile. Запись не запущена.", "Itogo", 0x10)
+        return
     recover_orphans(cfg.always_on.pending_dir, cfg.always_on.min_segment_sec)
     from .capture.meetings import MeetingDetector, MeetingWatcher
 
     state = AppState(cfg, recorder=None, watcher=MeetingWatcher(), detect_fn=MeetingDetector())
     state.detect_enabled = cfg.always_on.detect_meetings
     stop = threading.Event()
-    ui: dict = {"toolbar": None, "journal": None}
+    ui: dict = {"toolbar": None, "journal": None, "live": None}
 
     threading.Thread(target=_recorder_thread, args=(state, stop), daemon=True,
                      name="recorder").start()
@@ -358,6 +383,49 @@ def main() -> None:
 
     state.on_open_journal = open_journal
 
+    def open_live(*_):
+        """Окно поверх созвона. Закрыли — перевод выключен, звук больше не уходит."""
+        state.live_start()
+        try:
+            show_live()
+        except Exception:
+            state.live_close()               # окна нет — звук никуда не уходит
+            raise
+
+    def show_live():
+        if ui.get("live") is not None:
+            ui["live"].restore()
+            ui["live"].show()
+            return
+        win = webview.create_window("Itogo · Живой перевод", f"{URL}/live", width=820, height=420,
+                                    min_size=(360, 200), on_top=True, background_color="#1E1E1E")
+
+        def closed():
+            ui["live"] = None
+            state.live_close()
+
+        def shown():
+            # свои субтитры не должны попасть на демонстрацию экрана (WDA_EXCLUDEFROMCAPTURE)
+            import ctypes
+
+            ctypes.windll.user32.SetWindowDisplayAffinity(
+                ctypes.c_void_p(win.native.Handle.ToInt64()), 0x11)
+        win.events.closed += closed
+        win.events.shown += shown
+        ui["live"] = win
+
+    state.on_open_live = open_live
+
+    def open_live_from_tray(*_):
+        from .live import LiveError
+
+        try:
+            open_live()
+        except LiveError as exc:
+            icon.notify(str(exc), "Itogo · Живой перевод")
+        except Exception:
+            logging.exception("окно живого перевода")
+
     def toggle_toolbar(*_):
         # видимость решает AppState, окно подтянется в _updater
         if state.toolbar_visible() and not state.toolbar_is_dot:
@@ -368,7 +436,7 @@ def main() -> None:
 
     from . import dictation_windows
     from .dictation import Dictation
-    from .dictation_stt import transcribe as dictate
+    from .dictation_stt import edit as edit_selection, transcribe as dictate
 
     def notify_dictation(message):
         try:
@@ -377,11 +445,15 @@ def main() -> None:
             logging.warning("Не удалось показать уведомление диктовки")
 
     state.dictation = Dictation(state, stop, dictation_windows, dictate, notify_dictation)
+    state.dictation.edit = edit_selection
+    from .english import translate as to_english
+    state.dictation.to_english = to_english
 
     def quit_app(icon, item):
         logging.info("выход из меню")
         stop.set()
         state.dictation.cancel()
+        state.live_close()
         if state.recorder is not None:
             state.recorder.stop()            # сохраняем открытую запись
         icon.stop()
@@ -413,9 +485,15 @@ def main() -> None:
                                                  state._recorder_status().get("session")),
                                              visible=recording),
                             pystray.Menu.SEPARATOR,
-                            pystray.MenuItem("Диктовка · Ctrl+Alt+F9", None, enabled=False),
+                            pystray.MenuItem("Живой перевод с английского", open_live_from_tray),
+                            pystray.Menu.SEPARATOR,
+                            pystray.MenuItem(lambda item: "Диктовка · "
+                                             + state.dictation.status()["hotkey"], None, enabled=False),
                             pystray.MenuItem("Скопировать диктовку",
                                              lambda i, it: state.dictation.copy_last()),
+                            pystray.MenuItem("Распознать ещё раз",
+                                             lambda i, it: state.dictation.retry(),
+                                             visible=lambda item: state.dictation.status()["retry"]),
                             pystray.MenuItem("Отменить и очистить · Ctrl+Alt+F10",
                                              lambda i, it: state.dictation.cancel()),
                             pystray.Menu.SEPARATOR,

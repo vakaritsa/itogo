@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 from fastapi import Body, HTTPException, Query, Response
 
-from . import index, series, share, voices, winshell
+from . import index, series, share, vocab, voices, winshell
 from .atomic import lock_for, write_text
+from .privacy import CloudBlocked
 from .journal import clean_title, parse_frontmatter, resolve_entry
 
 
@@ -141,7 +142,7 @@ def register(app, state):
 
     @app.get("/api/journal")
     def journal(q: str = ""):
-        entries = index.search(root, q) if q.strip() else index.list_entries(root)
+        entries = index.search_any(root, [q, *vocab.variants(q, vocab.current(state.cfg))]) if q.strip() else index.list_entries(root)
         archive = Path(ao.archive_dir)
         folders = {d.name for d in archive.iterdir() if d.is_dir()} if archive.is_dir() else set()
         return [dict(e, audio=e["session"] in folders if e["session"] else
@@ -155,7 +156,14 @@ def register(app, state):
     @app.get("/api/overview")
     def overview():
         count = sum(1 for _ in recovery.iterdir()) if recovery.is_dir() else 0
-        return {**index.overview(root), "quotas": quota_rows(state.cfg), "providers": quota_providers(state.cfg),
+        from . import task_archive
+
+        found = index.overview(root)
+        task_archive.mark(found["tasks"], index.list_entries(root))
+        old = {id(t) for t in task_archive.stale(found["tasks"], task_archive.OLD_DAYS)}
+        for t in found["tasks"]:
+            t["stale"] = id(t) in old and not t["archived"]
+        return {**found, "quotas": quota_rows(state.cfg), "providers": quota_providers(state.cfg),
                 "recovery_count": count}
 
     @app.post("/api/recovery/open")
@@ -166,9 +174,10 @@ def register(app, state):
         return {"ok": True}
 
     @app.get("/api/transcript/audio")
-    def audio(rel: str, start: int = Query(0, ge=0)):
+    def audio(rel: str, start: int = Query(0, ge=0), side: str = Query("", pattern="^(mic|sys)?$")):
         text = entry(rel).read_text(encoding="utf-8")
-        return Response(clip(_tracks(ao.archive_dir, text), start), media_type="audio/wav",
+        tracks = [p for p in _tracks(ao.archive_dir, text) if not side or p.stem == side]
+        return Response(clip(tracks, start), media_type="audio/wav",
                         headers={"Cache-Control": "no-store"})
 
     @app.post("/api/transcript/project")
@@ -189,6 +198,118 @@ def register(app, state):
                 head += "\n" + line
             write_text(path, head + sep + rest)
         return {"ok": True, "project": value}
+
+    @app.post("/api/tasks/archive")
+    def archive_tasks(body: dict = Body(...)):
+        from . import task_archive
+
+        try:
+            return {"changed": _archive(task_archive, body)}
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            raise HTTPException(500, "Не удалось прочитать или записать список убранных задач") from e
+
+    def _archive(task_archive, body):
+        if body.get("restore") is True:
+            return task_archive.restore()
+        one = body.get("task")
+        tasks, entries = index.tasks(root), index.list_entries(root)
+        if isinstance(one, dict):
+            tasks = [t for t in tasks if t["rel"] == one.get("rel") and t["text"] == one.get("text")]
+            if not tasks:
+                raise HTTPException(409, "Задачи изменились. Обновите список")
+            return task_archive.put(tasks, entries)
+        if body.get("stale") is not True:
+            raise HTTPException(400, "Укажите, какие задачи убрать")
+        return task_archive.put(task_archive.stale(tasks, task_archive.OLD_DAYS), entries)
+
+    @app.post("/api/ask")
+    def ask_meetings(body: dict = Body(default={})):
+        from . import recall
+        from .ai.enhance import ai_allowed
+        from .ai.llm import LLMError
+
+        question = body.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise HTTPException(400, "Напишите вопрос")
+        if len(question) > recall.MAX_QUESTION:
+            raise HTTPException(400, f"Слишком длинно, можно до {recall.MAX_QUESTION} знаков")
+        rel = body.get("rel", "")                    # пусто — по всем встречам
+        if not isinstance(rel, str):
+            raise HTTPException(400, "Встреча указана неверно")
+        cloud = ai_allowed(state.cfg)
+        try:
+            return recall.ask(root, question, state.cfg, cloud=cloud, rel=rel)
+        except (LLMError, CloudBlocked):         # отрывки полезны и без ответа
+            return {**recall.ask(root, question, state.cfg, cloud=False, rel=rel), "failed": True}
+
+    @app.get("/api/brief")
+    def brief_for_call(project: str = "", person: str = ""):
+        from . import brief
+
+        return brief.for_call(root, project, person)
+
+    @app.get("/api/transcript/figures")
+    def meeting_figures(rel: str):
+        from . import figures
+        from .ai.enhance import raw_path
+
+        path = entry(rel)
+        try:
+            raw = raw_path(path).read_text(encoding="utf-8")
+        except OSError:
+            raw = None
+        return figures.check(path.read_text(encoding="utf-8"), raw)
+
+    @app.get("/api/transcript/projects")
+    def project_hints(rel: str):
+        from . import projects
+
+        entry(rel)
+        return {"projects": projects.for_meeting(root, rel)}
+
+    @app.post("/api/agreements/check")
+    def agreements_check():
+        from . import agreements
+        from .ai.enhance import ai_allowed
+        from .ai.llm import LLMError
+
+        if not ai_allowed(state.cfg):
+            raise HTTPException(400, "ИИ-обработка выключена, нет ключа Groq или включён приватный режим")
+        try:
+            return {"checked": agreements.check_guesses(root, state.cfg)}
+        except LLMError:
+            raise HTTPException(503, "Groq не ответил или лимит на сегодня исчерпан. Попробуйте позже.")
+
+    @app.get("/api/agreements")
+    def agreements_list():
+        from . import agreements
+
+        found = agreements.overview(root)
+        for chain in found:
+            for step in chain["steps"]:
+                path = resolve_entry(root, step["rel"])
+                try:
+                    step["source"] = path and agreements.source(path.read_text(encoding="utf-8"), step["what"])
+                except OSError:
+                    step["source"] = None
+        return {"chains": found, "rejected": agreements.rejected()}
+
+    @app.post("/api/agreements/restore")
+    def agreements_restore():
+        from . import agreements
+
+        agreements.restore()
+        return {"ok": True}
+
+    @app.post("/api/agreements/link")
+    def agreements_link(body: dict = Body(...)):
+        from . import agreements
+
+        a, b, same = body.get("a"), body.get("b"), body.get("same")
+        if not (isinstance(a, str) and isinstance(b, str) and a and b and a != b and isinstance(same, bool)):
+            raise HTTPException(400, "Не удалось понять ответ")
+        agreements.decide(a, b, same)
+        return {"ok": True}
 
     @app.get("/api/series/compare")
     def compare(rel: str):

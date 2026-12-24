@@ -2,7 +2,7 @@
 
 Серия — время начала и состав участников. Встреча относится к серии, если
 началась в пределах получаса от её времени и в ней есть хотя бы половина
-постоянных участников. Серии хранятся в series.json в папке программы.
+постоянных участников. Серии хранятся в series.json в профиле пользователя.
 """
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from datetime import datetime
 from pathlib import Path
 
 from .atomic import lock_for, write_text
-from .config import ROOT
+from .config import PROFILE
 from .journal import clean_title, list_entries, rename_file, set_title
 from .voices import is_unnamed
 
-STORE = ROOT / "series.json"
+STORE = PROFILE / "series.json"
 NEAR_MIN = 30
 SAME_PEOPLE = 0.5
 MIN_DAYS = 3                 # столько разных дней, чтобы назвать это привычкой

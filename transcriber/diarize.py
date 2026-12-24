@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .config import Config
-from .privacy import enabled
+from .privacy import enabled, offline_models
 
 
 @dataclass
@@ -33,6 +33,11 @@ def disable_telemetry() -> None:
 
 
 def _cached_pipeline(dst: Path, default_plda: dict | None = None) -> Path:
+    with offline_models():
+        return _find_pipeline(dst, default_plda)
+
+
+def _find_pipeline(dst: Path, default_plda: dict | None) -> Path:
     import yaml
     from huggingface_hub import hf_hub_download
 
@@ -74,7 +79,7 @@ def _get_pipeline(cfg: Config):
             from pyannote.audio.pipelines import SpeakerDiarization
 
             plda = signature(SpeakerDiarization).parameters.get("plda")
-            with TemporaryDirectory() as tmp:
+            with TemporaryDirectory() as tmp, offline_models():
                 checkpoint = _cached_pipeline(Path(tmp) / "config.yaml", plda.default if plda else None)
                 pipe = Pipeline.from_pretrained(str(checkpoint), **{token_arg: False})
         else:

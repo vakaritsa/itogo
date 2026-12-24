@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ name }}</title>
-<style>{% include "panel.css" %}</style>
+<style>{% include "panel.css" %}{% include "tour.css" %}</style>
 </head>
-<body data-s="idle"{% if intro %} data-intro{% endif %}>
+<body data-s="idle"{% if intro %} data-intro{% endif %}{% if tour %} data-tour{% endif %}>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <symbol id="i-search" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 4 4"/></symbol>
   <symbol id="i-mic" viewBox="0 0 18 18"><rect x="6.5" y="2" width="5" height="8.5" rx="2.5"/><path d="M3.5 8.5a5.5 5.5 0 0 0 11 0M9 14v2.5"/></symbol>
@@ -18,15 +18,28 @@
   <symbol id="i-more" viewBox="0 0 18 18"><path d="M4 9h.01M9 9h.01M14 9h.01" stroke-width="2.6"/></symbol>
   <symbol id="i-play" viewBox="0 0 18 18"><path d="M6 3.5v11l8.500-5.500z"/></symbol>
   <symbol id="i-tasks" viewBox="0 0 18 18"><path d="m2.5 5 1.5 1.5 3-3M2.5 12l1.5 1.5 3-3M9 5h6.5M9 12h6.5"/></symbol>
+  <symbol id="i-lang" viewBox="0 0 18 18"><path d="M2 4.500h7.500M5.700 2.500v2M8 4.500c-.6 3-2.600 5.200-5.500 6.500M3.700 7c1 1.800 2.400 3 4.300 3.800M8.500 15.500l3.300-8 3.300 8M9.600 13h4.400"/></symbol>
+  <symbol id="i-down" viewBox="0 0 18 18"><path d="m5 7 4 4 4-4"/></symbol>
+  <symbol id="i-prep" viewBox="0 0 18 18"><path d="M3 4.500h12v11H3zM3 8h12M6 2.500v3M12 2.500v3M6.500 11.700l1.700 1.600 3.300-3.200"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 18 18"><path d="M8 3c.6 3.400 1.900 4.700 5.200 5.300C9.900 8.900 8.600 10.200 8 13.600 7.400 10.200 6.100 8.900 2.800 8.300 6.100 7.700 7.400 6.400 8 3zM14 11.500v4M12 13.500h4"/></symbol>
+  <symbol id="i-help" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.500"/><path d="M7 7.300a2 2 0 1 1 2.900 1.800c-.6.300-.9.700-.9 1.300M9 12.700h.01"/></symbol>
+  <symbol id="i-again" viewBox="0 0 18 18"><path d="M14.500 9a5.500 5.500 0 1 1-1.700-4M13 2.500V5.300h-2.800"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 18 18"><path d="m11 4-5 5 5 5"/></symbol>
+  <symbol id="i-next" viewBox="0 0 18 18"><path d="m7 4 5 5-5 5"/></symbol>
   <symbol id="i-close" viewBox="0 0 18 18"><path d="m4.5 4.5 9 9M13.5 4.5l-9 9"/></symbol>
 </defs></svg>
 
 <nav class="side" aria-label="Встречи">
-  <div class="brand">{% include "_mark.html" %}<b>{{ name }}</b></div>
+  <div class="brand">{% include "_mark.html" %}<b>{{ name }}</b>
+    <button class="nav square" id="tour-btn" title="Что умеет программа" aria-label="Что умеет программа"><svg class="i"><use href="#i-help"/></svg></button>
+  </div>
   <div class="rec" id="rec">
     <button class="btn main start" data-kind="meeting" title="Ваш микрофон и звук компьютера"><i></i>Записать встречу</button>
-    <button class="btn small" data-kind="mic" title="Разговор рядом или телефон на громкой связи"><svg class="i"><use href="#i-mic"/></svg>Микрофон</button>
-    <button class="btn small" id="import" title="Голосовое, диктофон, запись созвона"><svg class="i"><use href="#i-file"/></svg>Из файла</button>
+    <button class="btn main ways" id="ways" aria-label="Другие способы записи" title="Другие способы записи" aria-expanded="false" aria-controls="ways-menu"><svg class="i"><use href="#i-down"/></svg></button>
+    <div class="ways-menu" id="ways-menu" hidden>
+      <button data-kind="mic"><svg class="i"><use href="#i-mic"/></svg><span><b>Только микрофон</b><small>Разговор рядом или телефон на громкой связи</small></span></button>
+      <button id="import"><svg class="i"><use href="#i-file"/></svg><span><b>Расшифровать файл</b><small>Голосовое, диктофон, запись созвона</small></span></button>
+    </div>
     <input type="file" id="import-file" accept="audio/*,video/*,.ogg,.oga,.opus,.m4a,.mp3,.wav,.webm,.mp4" hidden>
   </div>
   <div class="live" id="live" hidden>
@@ -36,13 +49,17 @@
     <div class="levels"><b>Вы</b><span><i id="lv-mic"></i></span><b id="lv-sys-l">Собеседники</b><span id="lv-sys-b"><i id="lv-sys"></i></span></div>
   </div>
   <div class="notice" id="notice" role="status"></div>
-  <div class="search"><svg class="i"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Поиск по тексту встреч" aria-label="Поиск по тексту встреч"></div>
-  <div class="library-nav"><button class="btn" id="overview-btn" aria-pressed="false"><svg class="i"><use href="#i-tasks"/></svg>Задачи и статистика</button></div>
+  <button class="translate" id="live-btn"><svg class="i"><use href="#i-lang"/></svg><span><b>Живой перевод</b><small>Английский созвон по-русски</small></span></button>
+  <div class="library-nav">
+    <button class="nav" id="brief-btn" aria-pressed="false"><svg class="i"><use href="#i-prep"/></svg>Подготовка к созвону</button>
+    <button class="nav" id="overview-btn" aria-pressed="false"><svg class="i"><use href="#i-tasks"/></svg>Задачи и договорённости</button></div>
+  <div class="search"><svg class="i"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Найти или спросить" aria-label="Поиск по тексту встреч или вопрос к ним" aria-describedby="ask-btn"></div>
+  <button class="ask-row" id="ask-btn" aria-pressed="false" hidden><svg class="i"><use href="#i-spark"/></svg><span id="ask-label"></span></button>
   <div class="scroll"><div id="queue"></div><div id="entries"></div></div>
   <div class="foot">
-    <button class="btn" id="gear" aria-pressed="false"><svg class="i"><use href="#i-gear"/></svg>Настройки</button>
-    <button class="btn" id="dict-btn" aria-pressed="false"><svg class="i"><use href="#i-book"/></svg>Словарь</button>
-    <button class="btn square" id="folder" title="Открыть папку с записями" aria-label="Папка с записями"><svg class="i"><use href="#i-folder"/></svg></button>
+    <button class="nav" id="gear" aria-pressed="false"><svg class="i"><use href="#i-gear"/></svg>Настройки</button>
+    <button class="nav" id="dict-btn" aria-pressed="false"><svg class="i"><use href="#i-book"/></svg>Словарь</button>
+    <button class="nav square" id="folder" title="Открыть папку с записями" aria-label="Папка с записями"><svg class="i"><use href="#i-folder"/></svg></button>
   </div>
 </nav>
 <main class="sheet" id="sheet"></main>
@@ -50,6 +67,7 @@
 <dialog id="share" aria-labelledby="share-t"><div class="sh">
   <header><h1 id="share-t">Поделиться</h1><button class="btn square" id="share-x" aria-label="Закрыть"><svg class="i"><use href="#i-close"/></svg></button></header>
   <div class="parts" id="parts"></div>
+  <div id="share-warn" role="status"></div>
   <textarea id="share-text" readonly aria-label="Текст, который уйдёт"></textarea>
   <div class="go">
     <button class="btn main" id="sh-copy">Скопировать текст</button>
@@ -77,9 +95,10 @@
   <div class="err" id="vimport-err" role="alert" hidden></div>
   <div class="go"><button class="btn" type="button" id="vimport-cancel">Отмена</button><button class="btn main">Добавить</button></div>
 </form></dialog>
+{% include "_tour.html" %}
 <template id="intro-tpl"><div class="intro" role="img" aria-label="{{ name }}">{% include "_pen.html" %}</div></template>
 <div class="toast" id="toast" role="status"></div>
 <template id="mark-tpl">{% include "_mark.html" %}</template>
-<script>{% include "panel.js" %}</script>
+<script>{% include "panel.js" %}{% include "tour.js" %}</script>
 </body>
 </html>

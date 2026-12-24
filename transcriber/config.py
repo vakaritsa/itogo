@@ -2,14 +2,99 @@
 from __future__ import annotations
 
 import json
+import threading
 import os
+import subprocess
+import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
-from .atomic import write_text
+from .atomic import move, write_text
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "config.json"
+PROFILE = Path(os.environ["LOCALAPPDATA"]) / "Itogo" / "profile" if os.name == "nt" else ROOT
+CONFIG_PATH = PROFILE / "config.json"
+PROFILE_FILES = ("config.json", "voices.json", "dictionary.json", "series.json")
+
+
+def legacy_dirs() -> Iterable[Path]:
+    """До замены ярлыков находим старую установку, ZIP или запуск из исходников."""
+    import winreg
+
+    script = r"""
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in 'Startup','Programs','DesktopDirectory') {
+        foreach ($name in 'Itogo','Итого','Транскрибатор') {
+            $link = Join-Path ([Environment]::GetFolderPath($folder)) "$name.lnk"
+            if (Test-Path -LiteralPath $link) { $shell.CreateShortcut($link).TargetPath }
+        }
+    }
+    """
+    try:
+        result = subprocess.run(
+            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    else:
+        for line in result.stdout.decode("utf-8-sig").splitlines():
+            exe = Path(line)
+            if exe.is_absolute() and not exe.drive.startswith("\\") and exe.name.lower() in (
+                    "itogo.exe", "transcribator.exe"):
+                yield exe.parent
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo") as key:
+            installed = Path(winreg.QueryValueEx(key, "InstallLocation")[0])
+            if installed.is_absolute():
+                yield installed
+    except FileNotFoundError:
+        pass
+    yield ROOT
+    yield Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Itogo"
+
+
+def migrate_profile(profile: Path, candidates: Iterable[Path]) -> None:
+    """Один источник, без слияния ключей разных копий. Публикуем каталог целиком."""
+    if profile.is_dir():
+        return
+    fallback = None
+    for folder in candidates:
+        if (folder / "config.json").is_file():
+            break
+        if fallback is None and any((folder / f).is_file() for f in PROFILE_FILES[1:]):
+            fallback = folder
+    else:
+        folder = fallback
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=profile.parent) as temp:
+        stage = Path(temp)
+        if folder:
+            for name in PROFILE_FILES:
+                src = folder / name
+                if src.is_file():
+                    content = src.read_bytes()
+                    json.loads(content.decode("utf-8"))
+                    (stage / name).write_bytes(content)
+            staged_config = stage / "config.json"
+            cfg = load_config(staged_config)
+            if not cfg.always_on.root.is_absolute():
+                data = json.loads(staged_config.read_text(encoding="utf-8"))
+                data["always_on"]["output_dir"] = str((folder / cfg.always_on.root).resolve())
+                staged_config.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            move(stage, profile, 10)
+        except FileExistsError:
+            if not profile.is_dir():
+                raise
+
+
+def prepare_profile() -> None:
+    if os.name == "nt":
+        migrate_profile(PROFILE, legacy_dirs())
 
 
 def default_output_dir() -> str:
@@ -40,7 +125,9 @@ class AlwaysOn:
     auto_record_calls: bool = True
     # Панелька записи: "auto" — только во время записи и созвона,
     # "always" — всегда на экране (крестик прячет до клика по трею).
-    toolbar_mode: str = "auto"
+    toolbar_fold: str = "fast"          # через сколько сворачивается: fast, slow, never
+    toolbar_place: str = ""             # «x,y» правого нижнего угла, куда кружок перетащили
+    toolbar_mode: str = "always"
 
     @property
     def root(self) -> Path:
@@ -58,7 +145,7 @@ class AlwaysOn:
 @dataclass
 class Config:
     model_size: str = "large-v3"       # large-v3 | medium | small
-    language: str = "ru"
+    language: str = "ru"                 # "multi" — русский и английский вперемешку
     compute_type: str = "int8"          # int8 для CPU
     num_speakers: str = "auto"          # "auto" или число в виде строки
     hf_token: str = ""                   # токен Hugging Face для pyannote
@@ -80,7 +167,18 @@ class Config:
     # текст без слов-паразитов и итоги — кратко, решения, задачи.
     dictation_cleanup: bool = True
     dictation_auto_insert: bool = True
+    live_terms: str = ""                 # живой перевод: строки «ESP = УЭЦН»
+    dictation_format: bool = True        # «новый абзац», списки и оговорки, локально
+    dictation_hotkey: str = "ctrl+alt+f9"   # любое сочетание, см. hotkeys.py
+    dictation_edit_hotkey: str = ""      # правка выделенного голосом; пусто — выключена
+    dictation_english_hotkey: str = ""   # говорить по-русски, вводить по-английски; пусто — выключена
+    dictation_phrases: str = ""          # быстрые фразы: строки «моя подпись = С уважением,\\nАнна»
+    share_words: str = ""                # свои слова, о которых предупредить перед отправкой
+    seen_hints: str = ""                 # показанные подсказки через запятую: tour, dict
+    dictation_history: bool = False      # помнить последние диктовки до выхода из программы
     dictation_model: str = "whisper-large-v3-turbo"
+    # отдельная модель: быстрее, и её лимит не отнимает итоги у встреч
+    dictation_ai_model: str = "openai/gpt-oss-20b"
     ai_enabled: bool = True
     ai_summary: bool = True
     voice_names: bool = True             # узнавать собеседников по голосу, локально
@@ -106,6 +204,8 @@ class Config:
 
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
+    if path == CONFIG_PATH:
+        prepare_profile()
     if not path.exists():
         return Config()
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -118,5 +218,15 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     return cfg
 
 
+_saving = threading.Lock()
+
+
 def save_config(cfg: Config, path: Path = CONFIG_PATH) -> None:
-    write_text(path, json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
+    with _saving:                        # снимок и запись вместе: поздний старый снимок не затрёт новый
+        if path == CONFIG_PATH:
+            prepare_profile()
+        write_text(path, json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    prepare_profile()

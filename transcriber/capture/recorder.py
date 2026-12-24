@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import shutil
 import threading
@@ -60,6 +61,7 @@ class Recorder:
         self._mic: TrackWriter | None = None
         self._sys: TrackWriter | None = None
         self._elapsed = 0.0
+        self._unsaved: list[tuple[Session, float]] = []   # закрыты, но ещё не в очереди
         self._manual_kind: str | None = None
         self._manual_silence = 0.0
         self._quiet_since_ask = 0.0      # тишина после ответа «продолжить»
@@ -67,6 +69,9 @@ class Recorder:
         self._heard = {"mic": None, "sys": None}
         self._lock = threading.RLock()
         self._dictation: bytearray | None = None
+        self._private = False                # открытая запись личная
+        self.private_fn = lambda: False      # включён ли приватный режим сейчас
+        self.listener = None                 # кому отдавать звук собеседников на лету
         self.device_error: str | None = None   # звук пропал, идёт переподключение
         self._last_frame_at = self._last_mic_frame_at = time.monotonic()
         self._disk_check_at = float("-inf")
@@ -79,14 +84,19 @@ class Recorder:
 
     # --- управление ---
     def start_dictation(self) -> bool:
-        """Отдельный микрофонный буфер, вне журнала и очереди встреч."""
+        """Отдельный микрофонный буфер, вне журнала и очереди встреч.
+
+        Во время встречи собеседники пишутся как обычно, а в дорожку микрофона
+        идёт тишина: личная диктовка не должна попасть в расшифровку и итоги.
+        """
         with self._lock:
-            if (self._session is not None or self._paused or self._dictation is not None
+            if ((self._paused and self._session is None) or self._dictation is not None
                     or self.device_error or getattr(self.source, "mic_dev", True) is None):
                 return False
-            self.cutter.reset()
-            self._pad_pairs.clear()
-            self._heard = {"mic": None, "sys": None}
+            if self._session is None:
+                self.cutter.reset()
+                self._pad_pairs.clear()
+                self._heard = {"mic": None, "sys": None}
             self._dictation = bytearray()
             return True
 
@@ -103,7 +113,8 @@ class Recorder:
         закрывается и сохраняется — уже записанное не выбрасывается.
         """
         with self._lock:
-            self._dictation = None
+            if self._session is None or self._manual_kind is None:
+                self._dictation = None       # общая пауза: микрофон не слушаем совсем
             self._paused = True
             if self._manual_kind is None:
                 self._finish_open_segment()
@@ -116,6 +127,28 @@ class Recorder:
             self._paused = False
             self._manual_silence = self._quiet_since_ask = 0.0
             self.state = "recording" if self._session is not None else "idle"
+
+    def mark_foreign(self) -> None:
+        """Включили живой перевод: в этой встрече говорят и по-английски."""
+        with self._lock:
+            if self._session is not None:
+                self._session.update_meta(language="multi")
+
+    def mark_private(self) -> None:
+        """Приватный режим включили посреди записи: вся она остаётся на компьютере."""
+        with self._lock:
+            if self._session is not None:
+                self._private = True
+                self._session.update_meta(private=True)
+
+    def recording_private(self) -> bool:
+        with self._lock:
+            return self._session is not None and self._private
+
+    def forget_padding(self) -> None:
+        """Приватный режим выключили: услышанное до этого в новую запись не попадёт."""
+        with self._lock:
+            self._pad_pairs.clear()
 
     def set_auto(self, enabled: bool) -> None:
         """Переключить запись по речи, завершив уже начатый автосегмент."""
@@ -320,21 +353,31 @@ class Recorder:
 
     def _speech(self, mic_frame: bytes, sys_frame: bytes) -> bool:
         return (is_speech(self.vad, sys_frame, 16000, self.noise_floor)
-                or is_speech(self.vad, mic_frame, 16000, self.noise_floor))
+                or is_speech(self.vad, mic_frame, 16000, self.noise_floor)
+                or self._dictation is not None)      # диктовка — не тишина: встречу не закрывать
 
     def _handle(self, mic_frame: bytes, sys_frame: bytes) -> None:
         with self._lock:
+            dictating = self._dictation is not None
+            if dictating:
+                self._level_mic = max(frame_rms(mic_frame), self._level_mic * 0.85)
+                if len(self._dictation) < 120 * 32000:
+                    self._dictation.extend(mic_frame)
             if self._paused:
                 return
+            listener = self.listener         # другой поток может снять его в любой момент
+            if listener is not None and not (self._session is not None and self._private):
+                listener(sys_frame)          # живой перевод; только складывает в очередь
             now = time.monotonic()
             self._last_frame_at = now
             if getattr(self.source, "mic_frame_received", True):
                 self._last_mic_frame_at = now
-            if self._dictation is not None:
-                if len(self._dictation) < 120 * 32000:
-                    self._dictation.extend(mic_frame)
-                return
-            self._level_mic = max(frame_rms(mic_frame), self._level_mic * 0.85)
+            if dictating:
+                if self._session is None:
+                    return
+                mic_frame = bytes(len(mic_frame))
+            else:
+                self._level_mic = max(frame_rms(mic_frame), self._level_mic * 0.85)
             self._level_sys = max(frame_rms(sys_frame), self._level_sys * 0.85)
             if self._session is None:          # пока не пишем — просто слушаем
                 if is_speech(self.vad, mic_frame, 16000, self.noise_floor):
@@ -373,12 +416,13 @@ class Recorder:
 
         if self._session is not None:
             if not was_open:                       # сегмент только что открылся
-                for pad_mic, pad_sys in self._pad_pairs:
-                    self._write(pad_mic, pad_sys)
+                for pad_mic, pad_sys, private in self._pad_pairs:
+                    if self._private or not private:     # личное не попадёт в обычную запись
+                        self._write(pad_mic, pad_sys)
                 self._pad_pairs.clear()
             self._write(mic_frame, sys_frame)
         else:
-            self._pad_pairs.append((mic_frame, sys_frame))
+            self._pad_pairs.append((mic_frame, sys_frame, bool(self.private_fn())))
 
     def _write(self, mic_frame: bytes, sys_frame: bytes) -> None:
         self._mic.write(mic_frame)
@@ -387,8 +431,12 @@ class Recorder:
         self._elapsed += FRAME_MS / 1000.0
 
     def _open(self, source_app: str | None, kind: str, capture_mode: str) -> None:
+        self._private = bool(self.private_fn())
         self._session = Session.create(self.pending_dir, datetime.now(),
-                                       source_app, kind=kind, capture_mode=capture_mode)
+                                       source_app, kind=kind, capture_mode=capture_mode,
+                                       private=self._private)
+        if self.listener is not None:
+            self.mark_foreign()
         self._mic = TrackWriter(self._session.mic_wav)
         self._sys = TrackWriter(self._session.sys_wav) if kind != "mic" else None
         self._elapsed = 0.0
@@ -420,13 +468,27 @@ class Recorder:
             self._paused = False           # пауза была внутри этой записи
         if self.state in ("recording", "paused"):
             self.state = "paused" if self._paused else "idle"
-        try:
-            mic.close()
-        finally:
-            if sys is not None:
-                sys.close()
+        for track in filter(None, (mic, sys)):
+            try:
+                track.close()
+            except OSError:                # диск полон: записанное до этого уже в файле
+                logging.exception("дорожка %s закрыта с ошибкой", track.path)
         if keep:
-            session.update_meta(state="ready", duration_sec=elapsed,
-                                retry_at=(datetime.now() + timedelta(seconds=15)).isoformat())
+            self._unsaved.append((session, elapsed))
+            self.finish_unsaved()
         else:
             session.discard()
+
+    def finish_unsaved(self) -> None:
+        """Поставить закрытые записи в очередь. Диск был полон или занят — повторим позже."""
+        with self._lock:
+            waiting, self._unsaved = self._unsaved, []
+            for session, elapsed in waiting:
+                try:
+                    session.update_meta(
+                        state="ready", duration_sec=elapsed,
+                        retry_at=(datetime.now() + timedelta(seconds=15)).isoformat())
+                except (OSError, ValueError) as exc:
+                    if session.dir.is_dir():
+                        self._unsaved.append((session, elapsed))
+                        logging.warning("запись %s пока не в очереди: %s", session.dir.name, exc)

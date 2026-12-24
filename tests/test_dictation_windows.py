@@ -41,6 +41,7 @@ def test_hotkeys_dispatch_and_unregister(api):
     pressed = []
     events = iter((1, 999, 2))
     user32.RegisterHotKey.return_value = True
+    user32.GetAsyncKeyState.side_effect = [0x8000, 0]      # держат, потом отпустили
 
     def peek(pointer, hwnd, first, last, flags):
         assert (hwnd, first, last, flags) == (-1, 0x0312, 0x0312, 1)
@@ -59,29 +60,37 @@ def test_hotkeys_dispatch_and_unregister(api):
 
     user32.PeekMessageW.side_effect = peek
     on_error = Mock()
-    win.run_hotkeys(stop, lambda: pressed.append("toggle"), cancel, on_error)
+    win.run_hotkeys(stop, lambda: pressed.append("press"), lambda: pressed.append("release"), cancel, on_error)
 
-    assert pressed == ["toggle", "cancel"]
+    assert pressed == ["press", "release", "cancel"]
     assert user32.RegisterHotKey.call_args_list == [
-        call(None, 1, 0x4003, 0x78), call(None, 2, 0x4003, 0x79),
+        call(None, 2, 0x4003, 0x79), call(None, 1, 0x4003, 0x78),
     ]
     assert user32.UnregisterHotKey.call_args_list == [call(None, 2), call(None, 1)]
-    user32.GetAsyncKeyState.assert_not_called()
     on_error.assert_not_called()
 
 
-def test_hotkeys_roll_back_if_second_registration_fails(api, monkeypatch):
+def test_busy_key_is_reported_and_another_can_be_chosen(api, monkeypatch):
     user32, _ = api
-    user32.RegisterHotKey.side_effect = [True, False]
+    user32.RegisterHotKey.side_effect = [True, False, True]
+    stop, names = Event(), iter(["ctrl+alt+f9", "f8"])
+
+    def chosen():
+        name = next(names, None)
+        if name is None:
+            stop.set()
+        return name or "f8"
+    user32.PeekMessageW.return_value = False
     monkeypatch.setattr(ctypes, "get_last_error", lambda: 1409, raising=False)
     on_error = Mock()
 
-    win.run_hotkeys(Event(), Mock(), Mock(), on_error)
+    win.run_hotkeys(stop, Mock(), Mock(), Mock(), on_error, chosen)
 
-    assert "Ctrl+Alt+F10" in on_error.call_args.args[0]
+    on_error.assert_called_once()
+    assert "Ctrl+Alt+F9" in on_error.call_args.args[0]
     assert "1409" in on_error.call_args.args[0]
-    user32.UnregisterHotKey.assert_called_once_with(None, 1)
-    user32.PeekMessageW.assert_not_called()
+    assert user32.RegisterHotKey.call_args == call(None, 1, 0x4000, 0x77)
+    assert user32.UnregisterHotKey.call_args_list == [call(None, 2), call(None, 1)]
 
 
 def test_foreground_reports_window_and_focused_control(focused_window):
@@ -201,3 +210,55 @@ def test_busy_clipboard_releases_resources_without_emptying_it(api):
     user32.CloseClipboard.assert_not_called()
     user32.DestroyWindow.assert_called_once_with(44)
     kernel32.GlobalFree.assert_called_once_with(33)
+
+
+@pytest.mark.parametrize("app, enters, shifts", [
+    ("notepad.exe", 2, 0), ("telegram.exe", 2, 2), ("chrome.exe", 0, 0), ("mail in chrome.exe", 2, 2), ("", 0, 0),
+])
+def test_line_breaks_only_where_enter_is_harmless(focused_window, monkeypatch, app, enters, shifts):
+    monkeypatch.setattr(win, "_app", lambda target: app.removeprefix("mail in "))
+    monkeypatch.setattr("transcriber.webfield.multiline", lambda: app.startswith("mail in "))
+    keys = []
+
+    def send(count, inputs, _size):
+        keys.extend((i.ki.wVk, i.ki.wScan, i.ki.dwFlags) for i in inputs[:count])
+        return count
+    focused_window.SendInput.side_effect = send
+    assert win.insert("А\n\nБ", (100, 101))
+    assert sum(k == (0x0D, 0, 0) for k in keys) == enters
+    assert sum(k == (0x10, 0, 0) for k in keys) == shifts
+    assert sum(k == (0x10, 0, 2) for k in keys) == shifts          # Shift всегда отпущен
+    typed = "".join(chr(k[1]) for k in keys if k[2] == 4)
+    assert typed == ("АБ" if enters else "А Б")
+
+
+def test_cancelled_dictation_is_not_typed(focused_window):
+    assert not win.insert("Текст", (100, 101), lambda: False)
+    focused_window.SendInput.assert_not_called()
+
+
+def test_terminal_is_recognized_by_program(monkeypatch):
+    monkeypatch.setattr(win, "_app", lambda target: "windowsterminal.exe")
+    assert win.is_terminal((1, 2))
+    monkeypatch.setattr(win, "_app", lambda target: "notepad.exe")
+    assert not win.is_terminal((1, 2))
+
+
+def test_no_enter_in_dialog_windows(focused_window, monkeypatch):
+    monkeypatch.setattr(win, "_app", lambda target: "notepad.exe")
+
+    def class_name(hwnd, buffer, size):
+        buffer.value = "#32770"
+        return 6
+    focused_window.GetClassNameW.side_effect = class_name
+    focused_window.SendInput.side_effect = lambda count, inputs, size: (
+        count if all(i.ki.wVk != 0x0D for i in inputs[:count]) else pytest.fail("Enter"))
+    assert win.insert("calc.exe\nДальше", (100, 101))
+
+
+def test_focus_is_rechecked_after_the_last_question(focused_window):
+    def allowed():
+        focused_window.GetForegroundWindow.return_value = 200      # пока спрашивали, окно сменилось
+        return True
+    assert not win.insert("Текст", (100, 101), allowed)
+    focused_window.SendInput.assert_not_called()

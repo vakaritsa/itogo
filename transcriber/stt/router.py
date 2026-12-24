@@ -28,7 +28,8 @@ def _local(path: Path, model: str, *, cfg) -> list[Segment]:
     from ..config import Config
     from ..transcribe import transcribe
 
-    return transcribe(path, Config(model_size=model, always_on=cfg.always_on))
+    return transcribe(path, Config(model_size=model, always_on=cfg.always_on,
+                                   language=getattr(cfg, "language", "ru")))
 
 
 def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
@@ -46,7 +47,8 @@ def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
     net_error = None
     if not enabled(cfg) and cfg.groq_api_key:
         try:
-            prompt = vocab.stt_prompt(cfg)
+            # русская подсказка заставляет Whisper переводить английскую речь на русский
+            prompt = "" if cfg.language == "multi" else vocab.stt_prompt(cfg)
             check_cloud()
             segs = groq_fn(path, api_key=cfg.groq_api_key, model=cfg.groq_model,
                            language=cfg.language, prompt=prompt)
@@ -76,7 +78,8 @@ def transcribe_diarized(path: Path, cfg, dg_fn=None
     """Текст сразу со спикерами через Deepgram.
 
     None — Deepgram не настроен, запрещён приватным режимом или не ответил;
-    тогда вызывающий идёт старым путём (Groq + pyannote).
+    тогда вызывающий идёт старым путём (Groq + pyannote). Если другого движка
+    нет, ошибка Deepgram уходит наружу.
     """
     if not _deepgram_first(cfg):
         return None
@@ -96,6 +99,10 @@ def transcribe_diarized(path: Path, cfg, dg_fn=None
     except CloudBlocked:
         return None
     except (DeepgramUnavailable, DeepgramError) as e:
+        from ..settings import local_models
+
+        if not cfg.groq_api_key and not local_models():
+            raise                      # заменить нечем: пусть видна настоящая причина
         log.warning("Deepgram не сработал, перехожу к следующему: %s", e)
         return None
     return segs, turns, "deepgram"

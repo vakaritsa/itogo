@@ -46,7 +46,7 @@ def _wait_hint(headers, detail: str) -> float:
 
 def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
               sleep=time.sleep, opener=None, *,
-              before_send=None, cloud_proxy: str = "") -> dict:
+              before_send=None, cloud_proxy: str = "", timeout: float = 180) -> dict:
     """Один запрос с ответом-JSON. Ждёт минутный лимит, бросает дневной."""
     body = {"model": model, "messages": messages, "temperature": 0.2,
             "response_format": {"type": "json_object"}}
@@ -61,8 +61,8 @@ def chat_json(messages: list[dict], api_key: str, model: str, retries: int = 6,
         try:
             if before_send is not None:
                 before_send()
-            response = (open_cloud(req, timeout=180, cloud_proxy=cloud_proxy)
-                        if opener is None else opener(req, timeout=180))
+            response = (open_cloud(req, timeout=timeout, cloud_proxy=cloud_proxy)
+                        if opener is None else opener(req, timeout=timeout))
             with response as r:
                 observe("groq", "llm", model, api_key, getattr(r, "headers", None))
                 raw = json.loads(r.read().decode("utf-8"))

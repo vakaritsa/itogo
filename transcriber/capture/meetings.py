@@ -219,6 +219,10 @@ class MeetingWatcher:
         self._accepted = app
         self._absent_since = None
 
+    def release(self) -> None:
+        """Определение созвонов выключили: конца созвона не увидим, запись не трогаем."""
+        self._accepted = self._absent_since = None
+
     def tick(self, meeting: str | None, recording: bool, now: float) -> dict:
         if meeting != self.meeting:
             self._dismissed = False

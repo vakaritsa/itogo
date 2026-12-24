@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Живой перевод</title>
+<style>
+  :root { color-scheme:light dark; --bg:#F6F6F6; --text:#1B1B1B; --dim:#5F5F5F; --line:rgb(0 0 0/.1); --fill:rgb(0 0 0/.05); --warn:#8A4B00; }
+  @media (prefers-color-scheme:dark) { :root { --bg:#1E1E1E; --text:#FFF; --dim:#B4B4B4; --line:rgb(255 255 255/.12); --fill:rgb(255 255 255/.08); --warn:#FFD487; } }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; background:var(--bg); color:var(--text);
+    font:15px/1.4 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); }
+  #state { flex:1 1 120px; min-width:0; font-size:12px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #state.warn { color:var(--warn); white-space:normal; }
+  button { font:inherit; font-size:13px; color:inherit; height:30px; padding:0 12px; border:1px solid var(--line); border-radius:15px; background:var(--fill); cursor:pointer; white-space:nowrap; }
+  button.key { background:var(--text); color:var(--bg); border-color:transparent; font-weight:600; }
+  button.soft { background:none; border-color:transparent; color:var(--dim); padding:0 8px; } button.soft:hover { background:var(--fill); color:var(--text); }
+  button:disabled { opacity:.5; }
+  button:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
+  #list { flex:1; overflow-y:auto; margin:0; padding:4px 12px 12px; list-style:none; }
+  li { display:grid; grid-template-columns:2fr 3fr; gap:4px 18px; padding:8px 0; border-bottom:1px solid var(--line); }
+  .en { color:var(--dim); font-size:.87em; }
+  .ru { font-weight:500; }
+  .wait::after { content:"…"; color:var(--dim); }
+  #now { display:grid; grid-template-columns:2fr 3fr; gap:4px 18px; padding:8px 12px; min-height:46px; max-height:40vh; overflow:hidden; border-top:1px solid var(--line); font-style:italic; }
+  #now .ru { font-weight:400; color:var(--dim); }
+  #empty { padding:28px 12px; color:var(--dim); text-align:center; }
+  #reply { border-top:1px solid var(--line); padding:8px 12px; }
+  #reply form { display:flex; gap:8px; }
+  #reply textarea { flex:1; min-width:0; height:36px; max-height:96px; resize:none; scrollbar-width:none; font:inherit; color:inherit; padding:5px 10px; border:1px solid var(--line); border-radius:10px; background:var(--fill); }
+  #said { margin:8px 0 0; font-size:1.25em; font-weight:600; max-height:30vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #reply small { color:var(--dim); } #reply small.warn { color:var(--warn); }
+  #gist { position:relative; border-top:1px solid var(--line); padding:8px 44px 8px 12px; max-height:38vh; overflow:auto; background:var(--fill); }
+  #gist ul { margin:0; padding:0; list-style:none; } #gist li { display:block; border:0; padding:3px 0; font-weight:500; cursor:pointer; }
+  #gist li b { font-weight:400; color:var(--dim); } #gist li small { color:var(--warn); }
+  #gist-x { position:absolute; right:8px; top:6px; padding:0 10px; }
+  li.lit { background:var(--fill); }
+  @media (max-width:560px) { li, #now { grid-template-columns:1fr; } .ru { order:-1; } }
+</style>
+</head>
+<body>
+<header>
+  <span id="state" role="status">Подключаюсь…</span>
+  <button class="soft" id="less" aria-label="Мельче">А−</button><button class="soft" id="more" aria-label="Крупнее">А+</button>
+  <button class="soft" id="copy">Скопировать</button><button class="soft" id="toggle">Остановить</button><button class="key" id="what" title="Просьбы, вопросы и условия за последние пять минут. Реплики собеседника уйдут в Groq, один запрос.">Чего хочет?</button>
+</header>
+<div id="empty">Слушаю звук компьютера. Перевод появится, когда собеседник заговорит по-английски.</div>
+<ol id="list" aria-live="polite"></ol>
+<div id="now" aria-hidden="true"><span class="en" lang="en"></span><span class="ru"></span></div>
+<section id="gist" hidden><button id="gist-x" aria-label="Закрыть">×</button><ul></ul></section>
+<section id="reply">
+  <form><textarea id="answer" rows="1" maxlength="1500" aria-label="Ваш ответ по-русски" placeholder="Ответить: пишите или диктуйте по-русски"></textarea>
+    <button id="say">По-английски</button></form>
+  <p id="said" lang="en" aria-live="polite" hidden></p>
+  <small id="hint" role="status">Текст ответа уходит в Groq.</small>
+</section>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const rows = new Map();
+  let size = 15, on = true, run = null;
+  const post = (path) => fetch('/api/live/' + path, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:'{}' });
+  function draw(line) {
+    let row = rows.get(line.id);
+    if (!row) {
+      row = document.createElement('li');
+      row.append(Object.assign(document.createElement('span'), { className:'en', lang:'en' }), document.createElement('span'));
+      rows.set(line.id, row); $('list').append(row);
+      if (rows.size > 400) { const [old, el] = rows.entries().next().value; el.remove(); rows.delete(old); }
+    }
+    row.children[0].textContent = line.text;                 // только textContent: это чужая речь
+    row.children[1].textContent = line.ru || '';
+    row.children[1].className = 'ru' + (line.state === 'wait' ? ' wait' : '');
+  }
+  // уже переведённое второй раз не просим
+  function settled() { let id = 0; for (const [k, r] of rows) { if (r.children[1].classList.contains('wait')) break; id = k; } return id; }
+  function render(s) {
+    on = s.on;
+    $('toggle').textContent = on ? 'Остановить' : 'Включить';
+    if (s.run !== run) { run = s.run; rows.clear(); $('gist-x').onclick?.(); $('list').replaceChildren(); if (s.lines.length && s.lines[0].id > 1) return; }
+    const list = $('list'), stick = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    s.lines.forEach(draw);
+    $('empty').hidden = rows.size > 0 || !on;
+    list.hidden = !rows.size;
+    const [en, ru] = $('now').children;
+    en.textContent = s.interim || ''; ru.textContent = s.interim_ru || '';
+    const trouble = s.error || s.notice;
+    $('state').textContent = trouble || (on ? `${s.local ? 'Перевод на этом компьютере' : 'Перевод через Groq'} · речи ${String(s.minutes).replace('.', ',')} мин` : 'Перевод выключен');
+    $('state').classList.toggle('warn', !!trouble);
+    if (stick) list.scrollTop = list.scrollHeight;
+  }
+  (async function loop() {
+    try { render(await (await fetch('/api/live?after=' + settled())).json()); } catch (e) {}
+    setTimeout(loop, on ? 400 : 1500);
+  })();
+  $('toggle').onclick = async () => {
+    const r = await post(on ? 'stop' : 'start');
+    if (!r.ok) { $('state').textContent = (await r.json()).detail; $('state').classList.add('warn'); }
+  };
+  let asked = 0;
+  // высота списка меняется вместе с ответом: кто смотрел на последнюю фразу, должен её и видеть
+  let bottom = true;
+  $('list').onscroll = () => { const l = $('list'); bottom = l.scrollHeight - l.scrollTop - l.clientHeight < 60; };
+  new ResizeObserver(() => { if (bottom) $('list').scrollTop = $('list').scrollHeight; }).observe($('list'));
+  const hint = (text, bad) => { $('hint').textContent = text; $('hint').classList.toggle('warn', !!bad); };
+  $('reply').querySelector('form').onsubmit = async (e) => {
+    e.preventDefault();
+    const text = $('answer').value.trim(), mine = ++asked;
+    if (!text) return $('answer').focus();
+    $('say').disabled = true; $('said').hidden = true; hint('Перевожу…');
+    try {
+      const r = await fetch('/api/live/reply', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ text }) });
+      const d = await r.json();
+      if (mine !== asked) return;
+      if (!r.ok) return hint(d.detail, true);
+      $('said').textContent = d.text; $('said').hidden = false;
+      hint(d.check ? 'Числа не совпали с вашими. Проверьте перед тем, как сказать.' : 'Прочитайте вслух. Поле можно очистить клавишей Esc.', d.check);
+      $('answer').select();
+    } catch (err) { hint('Не получилось. Попробуйте ещё раз.', true); }
+    finally { if (mine === asked) $('say').disabled = false; }
+  };
+  $('answer').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('reply').querySelector('form').requestSubmit(); }
+    if (e.key === 'Escape') { asked++; $('say').disabled = false; $('answer').value = ''; $('said').hidden = true; hint('Текст ответа уходит в Groq.'); }
+  };
+  // «Чего он хочет?»: по кнопке, поверх перевода ничего само не всплывает
+  const KIND = { ask:'Спрашивает', want:'Просит', term:'Условие' };
+  let gisting = 0;
+  $('gist-x').onclick = () => { gisting++; $('gist').hidden = true; $('what').disabled = false; };
+  $('what').onclick = async () => {
+    const mine = ++gisting, list = $('gist').querySelector('ul');
+    const say = (text) => list.replaceChildren(Object.assign(document.createElement('li'), { textContent:text }));
+    $('what').disabled = true; $('gist').hidden = false; say('Смотрю последние минуты…');
+    try {
+      const r = await fetch('/api/live/gist', { method:'POST' }), d = await r.json();
+      if (mine !== gisting) return;
+      if (!r.ok) return say(d.detail);
+      if (!d.items.length) return say('За последние минуты просьб и условий не слышно.');
+      list.replaceChildren(...d.items.map(x => {
+        const li = document.createElement('li'), row = rows.get(x.line);
+        li.append(Object.assign(document.createElement('b'), { textContent:KIND[x.kind] + ': ' }), x.ru);
+        if (x.check) li.append(Object.assign(document.createElement('small'), { textContent:' Проверьте число по реплике.' }));
+        li.tabIndex = 0;
+        li.onclick = () => { if (!row) return; row.scrollIntoView({ block:'center' }); row.classList.add('lit'); setTimeout(() => row.classList.remove('lit'), 2500); };
+        li.onkeydown = (e) => { if (e.key === 'Enter') li.onclick(); };
+        return li;
+      }));
+    } catch (e) { if (mine === gisting) say('Не получилось. Попробуйте ещё раз.'); }
+    finally { if (mine === gisting) $('what').disabled = false; }
+  };
+  const zoom = (d) => { size = Math.min(26, Math.max(12, size + d)); $('list').style.fontSize = $('now').style.fontSize = size + 'px'; };
+  $('less').onclick = () => zoom(-2); $('more').onclick = () => zoom(2);
+  $('copy').onclick = async () => {
+    const text = [...rows.values()].map(r => r.children[0].textContent + '\n' + r.children[1].textContent).join('\n\n');
+    try { await navigator.clipboard.writeText(text); $('copy').textContent = 'Скопировано'; } catch (e) { $('copy').textContent = 'Не вышло'; }
+    setTimeout(() => $('copy').textContent = 'Скопировать', 1500);
+  };
+</script>
+</body>
+</html>

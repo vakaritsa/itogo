@@ -11,6 +11,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 
 from ..atomic import write_text
@@ -34,6 +35,7 @@ CLEAN_PROMPT = """Ты редактор расшифровок деловых р
 - исправь явно неверно распознанные слова, если правильное однозначно следует из контекста (например, «гуглтерия» → «бухгалтерия»);
 - термины и названия пиши так: {glossary};
 - реплики, которые целиком состоят из мусора распознавания («Продолжение следует...», «Субтитры сделал...», «Спасибо за просмотр»), верни пустой строкой.
+Реплики на английском и других языках оставь на языке оригинала, не переводи.
 Строго нельзя: менять смысл, добавлять то, чего не было, объединять или переставлять реплики, пересказывать.
 Числа, суммы, даты, номера переписывай ровно как в исходнике, не пересчитывай и не толкуй; непонятное число оставь как есть.
 Ответ — JSON {{"turns": [{{"i": номер, "text": "..."}}]}} с теми же номерами, что во входе."""
@@ -108,22 +110,37 @@ def _chunks(turns: list[Turn]) -> list[list[int]]:
     return out
 
 
-def clean_turns(turns: list[Turn], chat, glossary: list[str]) -> tuple[list[Turn], int]:
-    """Грамотные реплики. Возвращает (реплики, сколько кусков не удалось)."""
+# Готовые куски недоделанных транскриптов: повтор после лимита платит только за остаток.
+# Только в памяти, чтобы текст не оседал ещё в одном файле.
+_unfinished: dict[str, dict[str, dict[int, str]]] = {}
+UNFINISHED_MAX = 8
+
+
+def clean_turns(turns: list[Turn], chat, glossary: list[str],
+                ready: dict[str, dict[int, str]] | None = None) -> tuple[list[Turn], int]:
+    """Грамотные реплики. Возвращает (реплики, сколько кусков не удалось).
+
+    ready — ответы прошлого запуска по тексту запроса; новые добавляются туда же.
+    """
+    ready = {} if ready is None else ready
     turns = [t for t in turns if not _is_junk(t.text)]
     system = CLEAN_PROMPT.format(glossary=", ".join(glossary) or "как в исходнике")
     texts = [t.text for t in turns]
     failed = 0
     for idx in _chunks(turns):
-        payload = {"turns": [{"i": i, "text": turns[i].text} for i in idx]}
-        try:
-            out = chat([{"role": "system", "content": system},
-                        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-            got = {int(x["i"]): str(x.get("text", "")).strip()
-                   for x in out.get("turns", []) if "i" in x}
-        except (LLMError, ValueError, TypeError, AttributeError):
-            failed += 1
-            continue
+        payload = json.dumps({"turns": [{"i": i, "text": turns[i].text} for i in idx]},
+                             ensure_ascii=False)
+        got = ready.get(system + payload)
+        if got is None:
+            try:
+                out = chat([{"role": "system", "content": system},
+                            {"role": "user", "content": payload}])
+                got = {int(x["i"]): str(x.get("text", "")).strip()
+                       for x in out.get("turns", []) if "i" in x}
+            except (LLMError, ValueError, TypeError, AttributeError):
+                failed += 1
+                continue
+            ready[system + payload] = got
         for i in idx:
             if i not in got:
                 continue                              # пропустил — оставляем как было
@@ -274,21 +291,33 @@ def enhance_file(path: Path, chat, glossary: list[str] | None = None,
                 raw.parent.mkdir(exist_ok=True)
                 write_text(raw, source)
 
+        def ask(messages):
+            with entry.locked() as now:
+                if not now.exists():       # встречу удалили — её текст больше не отправляем
+                    raise FileNotFoundError(now)
+            return chat(messages)
+
         _, turns = parse(source)
+        job = sha256("\0".join(t.ts + t.text for t in turns).encode("utf-8")).hexdigest()
+        ready = _unfinished.pop(job, {})
         _, previous_turns = parse(current)
         initial_labels = _speaker_labels(turns, previous_turns)
         labeled = _apply_labels(turns, initial_labels)
-        cleaned, failed = clean_turns(labeled, chat, glossary or [])
+        cleaned, failed = clean_turns(labeled, ask, glossary or [], ready)
         summary, names = None, None
         if with_summary:
             try:
-                summary = summarize(cleaned, chat, glossary)
+                summary = summarize(cleaned, ask, glossary)
             except (LLMError, ValueError, TypeError, AttributeError):
                 failed += 1
             try:
-                names = guess_names(cleaned, chat)
+                names = guess_names(cleaned, ask)
             except (LLMError, ValueError, TypeError, AttributeError):
                 pass
+        if failed:
+            _unfinished[job] = ready
+            while len(_unfinished) > UNFINISHED_MAX:
+                _unfinished.pop(next(iter(_unfinished)), None)
         model = "+".join(getattr(chat, "used", [])) or "llm"
 
         with entry.locked() as path:

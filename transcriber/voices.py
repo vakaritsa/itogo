@@ -4,13 +4,14 @@
 этом компьютере). Подписали спикера — отпечаток запомнился под этим именем, и на
 следующих встречах программа предложит то же имя. Сама ничего не переименовывает.
 
-Отпечатки лежат в voices.json в папке программы и никуда не отправляются.
+Отпечатки лежат в voices.json в профиле пользователя и никуда не отправляются.
 Модель тяжёлая, поэтому считается в отдельном процессе: python -m transcriber.voices
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -20,12 +21,12 @@ from pathlib import Path
 
 from .atomic import write_text
 from .capture.session import Session, session_started
-from .config import ROOT
+from .config import PROFILE, ROOT
 from .diarize import disable_telemetry
 from .journal import parse_frontmatter
-from .privacy import enabled
+from .privacy import enabled, offline_models
 
-STORE = ROOT / "voices.json"
+STORE = PROFILE / "voices.json"
 SPANS = "speakers.json"          # кто когда говорил, пишет worker
 PRINTS = "voices.json"           # отпечатки участников этой записи
 MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
@@ -208,7 +209,8 @@ def voice_checkpoint(cfg=None) -> Path:
     from huggingface_hub.errors import HfHubHTTPError
 
     try:
-        return Path(hf_hub_download(MODEL, "pytorch_model.bin", local_files_only=True))
+        with offline_models():
+            return Path(hf_hub_download(MODEL, "pytorch_model.bin", local_files_only=True))
     except FileNotFoundError:
         if cfg is None or enabled(cfg):
             raise
@@ -265,6 +267,7 @@ def analyze(session: Path, transcript: Path, *, cfg=None) -> bool:
         r = subprocess.run([str(exe if exe.exists() else sys.executable), "-m",
                             "transcriber.voices", str(session), str(transcript), str(checkpoint)],
                            cwd=ROOT, capture_output=True, timeout=600,
+                           env={**os.environ, "HF_HUB_OFFLINE": "1"},   # модель уже на диске
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (ImportError, OSError, subprocess.TimeoutExpired):
         return False

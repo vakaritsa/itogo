@@ -28,6 +28,8 @@ class DeepgramError(RuntimeError):
 class DeepgramUnavailable(RuntimeError):
     """Сеть или сервис недоступны — имеет смысл повторить позже."""
 
+    sent = True          # False: до сервиса не достучались, запрос ничего не стоил
+
 
 def build_url(model: str, language: str, keyterms: list[str] | None = None) -> str:
     params = [("model", model), ("language", language), ("diarize_model", "latest"),
@@ -103,7 +105,7 @@ def parse_response(raw: dict) -> tuple[list[Segment], list[SpeakerTurn]]:
 
 def transcribe_file(path: Path, api_key: str, model: str, language: str,
                     keyterms: list[str] | None = None, retries: int = 3, *,
-                    before_send=None, cloud_proxy: str = ""
+                    before_send=None, cloud_proxy: str = "", timeout: float = 600
                     ) -> tuple[list[Segment], list[SpeakerTurn]]:
     """Отправляет готовый файл. Кидает DeepgramUnavailable при сбое сети."""
     path = Path(path)
@@ -121,7 +123,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
         try:
             if before_send is not None:
                 before_send()
-            with open_cloud(req, timeout=600, cloud_proxy=cloud_proxy) as r:
+            with open_cloud(req, timeout=timeout, cloud_proxy=cloud_proxy) as r:
                 observe("deepgram", "stt", model, api_key, getattr(r, "headers", None))
                 return parse_response(json.loads(r.read().decode("utf-8")))
         except urllib.error.HTTPError as e:
@@ -134,6 +136,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
             raise DeepgramError(f"HTTP {e.code}: {detail}") from e
         except urllib.error.URLError as e:
             last = DeepgramUnavailable(f"нет связи: {e.reason}")
+            last.sent = False
             time.sleep(2 ** attempt)
         except (TimeoutError, ConnectionError) as e:      # обрыв посреди ответа
             last = DeepgramUnavailable(f"нет связи: {e}")

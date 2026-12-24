@@ -31,10 +31,13 @@ def processing(directory: Path):
         _current.reset(token)
 
 
-def guarded(fn):
+def guarded(fn, *, after: bool = True):
+    """after=False — облачный ответ уже оплачен: вызывающий сначала сохранит его,
+    а потом сам проверит отмену."""
     def run(*args, **kwargs):
         check()
         result = fn(*args, **kwargs)
-        check()
+        if after:
+            check()
         return result
     return run

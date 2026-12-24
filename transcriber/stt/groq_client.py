@@ -24,6 +24,8 @@ class GroqError(RuntimeError):
 class GroqUnavailable(RuntimeError):
     """Сеть или сервис недоступны — имеет смысл повторить позже."""
 
+    sent = True          # False: до сервиса не достучались, запрос ничего не стоил
+
 
 class GroqRateLimited(GroqUnavailable):
     """Исчерпан лимит бесплатного тарифа (аудио-секунды в час/день).
@@ -125,7 +127,8 @@ def parse_response(raw: dict) -> list[Segment]:
 def transcribe_file(path: Path, api_key: str, model: str, language: str,
                     prompt: str = "", retries: int = 3,
                     opener=None, sleep=time.sleep, *,
-                    before_send=None, cloud_proxy: str = "") -> list[Segment]:
+                    before_send=None, cloud_proxy: str = "",
+                    timeout: float = 600, max_wait: float = SHORT_WAIT_SEC) -> list[Segment]:
     """Отправляет готовый (уже сжатый) файл. Кидает GroqUnavailable при сети."""
     path = Path(path)
     audio = path.read_bytes()
@@ -133,7 +136,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
         raise GroqError(
             f"{path.name}: {len(audio)/1024/1024:.1f} МБ больше лимита 25 МБ — "
             "нужно резать на части")
-    fields: dict = {"model": model, "language": language,
+    fields: dict = {"model": model, **({} if language == "multi" else {"language": language}),
                     "response_format": "verbose_json",
                     "timestamp_granularities[]": ["word", "segment"],
                     "temperature": "0"}
@@ -150,8 +153,8 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
         try:
             if before_send is not None:
                 before_send()
-            response = (open_cloud(req, timeout=600, cloud_proxy=cloud_proxy)
-                        if opener is None else opener(req, timeout=600))
+            response = (open_cloud(req, timeout=timeout, cloud_proxy=cloud_proxy)
+                        if opener is None else opener(req, timeout=timeout))
             with response as r:
                 observe("groq", "stt", model, api_key, getattr(r, "headers", None))
                 return parse_response(json.loads(r.read().decode("utf-8")))
@@ -160,7 +163,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
             detail = e.read().decode("utf-8", "replace")[:300]
             if e.code == 429:
                 wait = _retry_after(e.headers, detail)
-                if wait > SHORT_WAIT_SEC:
+                if wait > max_wait:
                     raise GroqRateLimited(f"лимит Groq: {detail[:160]}", wait) from e
                 sleep(wait + 0.5)
                 last = GroqRateLimited(f"лимит Groq: {detail[:160]}", wait)
@@ -172,5 +175,7 @@ def transcribe_file(path: Path, api_key: str, model: str, language: str,
             raise GroqError(f"HTTP {e.code}: {detail}") from e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last = GroqUnavailable(f"нет связи: {getattr(e, 'reason', e)}")
+            # URLError — сбой до отправки запроса целиком, остальное — уже при ответе
+            last.sent = not isinstance(e, urllib.error.URLError)
             sleep(2 ** attempt)
     raise last or GroqUnavailable("Groq недоступен")

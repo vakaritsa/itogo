@@ -204,6 +204,15 @@ def _excerpt(content: str, needle: str) -> str:
     return ("…" if start > line_start else "") + excerpt + ("…" if end == position + 94 else "")
 
 
+def search_any(root: Path, queries: list[str]) -> list[dict]:
+    """Записи, где есть хотя бы одно из написаний. Выдержка — по первому найденному."""
+    found: dict[str, dict] = {}
+    for query in queries:
+        for entry in search(root, query):
+            found.setdefault(entry["rel"], entry)
+    return sorted(found.values(), key=lambda e: e["date"], reverse=True)
+
+
 def search(root: Path, query: str) -> list[dict]:
     """Регистронезависимый поиск подстроки в записях и именах файлов."""
     needle = query.strip().casefold()

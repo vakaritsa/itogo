@@ -12,7 +12,7 @@ from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
-from ..atomic import write_text
+from ..atomic import move, write_text
 
 META = "meta.json"
 RECOVERY_DIR = "_recovery"
@@ -40,7 +40,7 @@ class Session:
     def create(cls, pending_dir: Path, started: datetime,
                source_app: str | None = None,
                kind: str = "meeting", *, capture_mode: str | None = None,
-               archive_dir: Path | None = None) -> "Session":
+               archive_dir: Path | None = None, private: bool = False) -> "Session":
         pending_dir = Path(pending_dir)
         archive_dir = Path(archive_dir) if archive_dir is not None else pending_dir.parent / "archive"
         pending_dir.mkdir(parents=True, exist_ok=True)
@@ -69,6 +69,8 @@ class Session:
             "attempts": 0,
             "queue_id": uuid4().hex,
         }
+        if private:
+            meta["private"] = True       # в облако не уйдёт и после выключения режима
         if capture_mode is not None:
             meta["capture_mode"] = capture_mode
         s.write_meta(meta)
@@ -129,7 +131,7 @@ def _isolate(d: Path, reason: str) -> None:
     for i in count(1):
         target = recovery_dir / (d.name if i == 1 else f"{d.name}_{i}")
         if not target.exists() and not target.is_symlink():
-            d.rename(target)
+            move(d, target)
             log.warning("Сессия сохранена для ручного восстановления (%s): %s", reason, target)
             return
 

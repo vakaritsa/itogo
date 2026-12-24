@@ -18,6 +18,19 @@ def lock_for(path: Path):
     return _LOCKS[hash(path) % len(_LOCKS)]
 
 
+def move(source: Path, target: Path, wait: float = 3) -> None:
+    """Переименовать, дождавшись антивируса: он держит только что записанные файлы открытыми."""
+    end = time.monotonic() + wait
+    while True:
+        try:
+            Path(source).rename(target)
+            return
+        except PermissionError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(.05)
+
+
 def write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
     path = Path(path)
     stream = tempfile.NamedTemporaryFile(mode="w", encoding=encoding, dir=path.parent,
@@ -28,12 +41,12 @@ def write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(5):
+        for attempt in range(10):
             try:
                 os.replace(tmp, path)
                 return
             except PermissionError:
-                if attempt == 4:
+                if attempt == 9:
                     raise
                 time.sleep(.025 * (attempt + 1))
     finally:

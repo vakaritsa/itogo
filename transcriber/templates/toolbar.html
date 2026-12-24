@@ -20,7 +20,8 @@
     border-radius:8px; pointer-events:none; transition:opacity .12s; }
   body[data-glass] .shell { background:var(--thin); }
   body[data-view="dot"] .shell { clip-path:inset(calc(100% - 36px) 0 0 calc(100% - 36px) round 18px); }
-  body[data-view="dot"] .shell::after { opacity:0; }
+  body[data-view="peek"] .shell { clip-path:inset(calc(100% - 36px) 0 0 calc(100% - 96px) round 18px); }
+  body:is([data-view="dot"],[data-view="peek"]) .shell::after { opacity:0; }
   button { font:inherit; color:inherit; height:34px; padding:0 14px; border:1px solid var(--edge); border-radius:17px;
     background:var(--fill); cursor:pointer; white-space:nowrap; transition:background-color .15s, scale .2s var(--ease); }
   button:hover { background:var(--hover); }
@@ -31,13 +32,26 @@
 
   /* панелька съезжает вправо и сжимается в знак */
   .prompt, .bar { transition:opacity .16s, translate .28s var(--ease); }
-  body[data-view="dot"] .prompt, body[data-view="dot"] .bar { opacity:0; translate:36px 0; }
-  .dot { position:fixed; right:0; bottom:0; width:36px; height:36px; display:grid; place-items:center; opacity:0;
+  body:is([data-view="dot"],[data-view="peek"]) :is(.prompt,.bar) { opacity:0; translate:36px 0; pointer-events:none; }
+  .dot { position:fixed; right:0; bottom:0; width:96px; height:36px; display:flex; align-items:center; opacity:0;
     pointer-events:none; transition:opacity .16s; }
+  body:is([data-view="dot"],[data-view="peek"]) .dot { pointer-events:auto; }
+  .dot button { height:36px; border:0; border-radius:0; background:none; padding:0; display:grid; place-items:center; }
+  .dot button:hover { background:var(--hover); }
+  .dot .hide { width:28px; color:var(--dim); pointer-events:none; }
+  body[data-view="peek"] .hide { pointer-events:auto; } .dot .open { width:68px; grid-template-columns:32px 36px; }
+  .dot .hide svg, .dot .open svg:not(.mark) { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+  .dot .hide, .dot .open svg:not(.mark) { opacity:0; translate:10px 0; transition:opacity .16s, translate .25s var(--ease); }
+  body[data-left] .shell, body[data-left] .dot * { transition:none; }
+  body[data-left][data-view="peek"] .dot { flex-direction:row-reverse; justify-content:flex-end; }
+  body[data-left][data-view="peek"] .dot .open { grid-template-columns:36px 32px; }
+  body[data-left][data-view="peek"] .dot .open .mark { order:-1; }
+  body[data-left][data-view="peek"] .dot .open svg:not(.mark) { scale:-1 1; }
+  body[data-view="peek"] :is(.hide, .open svg:not(.mark)) { opacity:1; translate:0 0; }
   .dot .mark { height:19px; }
   body[data-audio-warning] .dot .mark { display:none; }
-  body[data-audio-warning] .dot::after { content:"!"; color:var(--warn); font-weight:700; font-size:20px; }
-  body[data-view="dot"] .dot { opacity:1; transition-delay:.1s; }
+  body[data-audio-warning] .dot .open::after { content:"!"; color:var(--warn); font-weight:700; font-size:20px; }
+  body:is([data-view="dot"],[data-view="peek"]) .dot { opacity:1; transition-delay:.1s; }
   .mark { overflow:visible; flex:none; }
   .mark rect { transition:translate .5s var(--ease), fill .3s; }
   body[data-s="recording"] .mark rect:nth-child(2) { fill:#F0281E; translate:0 -12px; animation:beat 1.8s ease-in-out infinite; }
@@ -83,7 +97,7 @@
   .icon svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; }
   .close { border-color:transparent; background:transparent; color:var(--dim); width:28px; }
   @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
-  body[data-dictation] .bar button, body[data-dictation] .bar .meters { display:none; }
+  body[data-dictation] .bar button { display:none; }
   body[data-dictation] .text { flex:1; }
   body[data-dictation] #sub { font-size:12px; }
 </style>
@@ -111,13 +125,17 @@
     <button class="stop" data-act="record/stop" title="Завершить и расшифровать">Стоп</button>
     <button id="skip" title="Завершить и сохранить аудио без отправки в облако">Без расшифровки</button>
     <button class="icon" data-act="open_journal" title="Встречи и настройки" aria-label="Встречи и настройки"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
-    <button class="icon close" data-act="toolbar/close" title="Скрыть. Вернуть: значок в трее" aria-label="Скрыть"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+    <button class="icon close" data-act="toolbar/fold" title="Свернуть в кружок" aria-label="Свернуть в кружок"><svg viewBox="0 0 16 16"><path d="m6 3.500 4.500 4.500L6 12.500" stroke-linejoin="round"/></svg></button>
   </div>
-  <div class="dot" aria-hidden="true">{% include "_mark.html" %}</div>
+  <div class="dot">
+    <button class="hide" data-act="toolbar/close" title="Убрать до нового события. Вернуть: значок в трее" aria-label="Убрать"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+    <button class="open" data-act="toolbar/expand" title="Нажмите, чтобы раскрыть. Потяните, чтобы передвинуть" aria-label="Раскрыть панельку"><svg viewBox="0 0 16 16"><path d="M10 3.500 5.500 8l4.500 4.500"/></svg>{% include "_mark.html" %}</button>
+  </div>
 </div>
 <script>
   // зовёт программа, когда меняет видимую область окна
-  function setView(v) { document.body.dataset.view = v; }
+  // left — кружок у левого края: стрелка открывается вправо, а окно двигается само, поэтому без анимации
+  function setView(v, left) { document.body.toggleAttribute('data-left', !!left); document.body.dataset.view = v; }
   function setGlass(on) { document.body.toggleAttribute('data-glass', on); }
   const $ = (id) => document.getElementById(id);
   const KIND = { meeting: 'Встреча', mic: 'Микрофон', auto: 'Автозапись' };
@@ -137,6 +155,21 @@
     refresh();
   }
 
+  // кружок тянут мышью: короткое нажатие раскрывает, сдвиг больше 4 пикселей — переносит
+  let grab = null, dragged = false;
+  const dot = document.querySelector('.dot .open');
+  dot.addEventListener('pointerdown', (e) => {
+    if (e.button) return;
+    dragged = false; grab = { x: e.clientX, y: e.clientY, sx: e.screenX, sy: e.screenY };
+    dot.setPointerCapture(e.pointerId);
+  });
+  dot.addEventListener('pointermove', (e) => {
+    if (!grab || dragged || Math.hypot(e.screenX - grab.sx, e.screenY - grab.sy) < 5) return;
+    dragged = true;
+    post('toolbar/drag', { dx: Math.max(0, innerWidth - grab.x), dy: Math.max(0, innerHeight - grab.y) });
+  });
+  for (const end of ['pointerup', 'pointercancel']) dot.addEventListener(end, () => grab = null);
+  dot.addEventListener('click', (e) => { if (dragged) { e.stopImmediatePropagation(); dragged = false; } }, true);
   document.querySelectorAll('[data-act]').forEach(b =>
     b.addEventListener('click', () => post(b.dataset.act)));
   document.querySelectorAll('[data-kind]').forEach(b =>
@@ -196,8 +229,8 @@
     document.body.toggleAttribute('data-dictation', dictating);
     if (dictating) {
       mode = listening ? 'recording' : 'work';
-      label = listening ? 'Диктовка · ' + clock(dict.elapsed) : 'Распознаю диктовку…';
-      sub = listening ? 'Ctrl+Alt+F9 — готово · Ctrl+Alt+F10 — отмена' : 'Ctrl+Alt+F10 — отменить';
+      label = listening ? (dict.editing ? 'Что сделать с выделенным · ' : dict.english ? 'По-английски · ' : 'Диктовка · ') + clock(dict.elapsed) : 'Распознаю диктовку…';
+      sub = listening && dict.in_meeting ? 'В запись не попадёт, но в созвоне вас слышно' : listening ? (dict.hotkey || 'Ctrl+Alt+F9') + ' — готово · Ctrl+Alt+F10 — отмена' : 'Ctrl+Alt+F10 — отменить';
     }
     document.body.dataset.s = mode;
     document.body.toggleAttribute('data-audio-warning', !!warning);
@@ -208,7 +241,7 @@
 
     $('m-mic').querySelector('i').style.height = Math.round((r.level_mic || 0) * 100) + '%';
     $('m-sys').querySelector('i').style.height = Math.round((r.level_sys || 0) * 100) + '%';
-    $('m-sys').hidden = r.kind === 'mic';
+    $('m-sys').hidden = dictating || r.kind === 'mic';
 
     if (dictating) {
       $('prompt').classList.remove('on');

@@ -16,11 +16,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.3.2.0")]
+[assembly: AssemblyVersion("1.12.0.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.3.2";
+    const string App = "Itogo", Version = "1.12.0";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
@@ -68,8 +68,14 @@ static class Setup
     // --- установка ---
     public static void Install(string dir, bool desktop, bool autostart, Action<int> progress)
     {
-        if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any() && !IsOurs(dir))
+        if (Directory.Exists(dir) && !IsOurs(dir) && !OnlyUserFiles(dir))
             throw new Exception("Папка занята другими файлами:\n" + dir);
+        Mutex tray;
+        if (Mutex.TryOpenExisting(@"Local\AgentTranscribator.Tray", out tray))
+        {
+            tray.Dispose();
+            throw new Exception("Завершите запись и выйдите из Itogo через значок в трее. Затем повторите установку.");
+        }
         if (AppRunning(dir, false)) throw new Exception("Завершите запись и закройте Itogo и посредник. Затем повторите.");
         Directory.CreateDirectory(dir);
         string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
@@ -90,6 +96,17 @@ static class Setup
         }
         if (desktop || autostart)
         {
+            // После Link и записи InstallLocation путь к старой копии может исчезнуть.
+            var migrate = new ProcessStartInfo(Path.Combine(dir, "python", "python.exe"),
+                "-E -s -m transcriber.config") {
+                WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true
+            };
+            using (Process p = Process.Start(migrate))
+            {
+                p.WaitForExit();
+                if (p.ExitCode != 0)
+                    throw new Exception("Не удалось перенести настройки Itogo. Проверьте файлы JSON в старой папке и доступ к профилю Windows. Ярлыки не изменены.");
+            }
             Link(Environment.SpecialFolder.Programs, dir);
             if (desktop) Link(Environment.SpecialFolder.DesktopDirectory, dir);
             if (autostart) Link(Environment.SpecialFolder.Startup, dir);
@@ -140,6 +157,13 @@ static class Setup
     {
         return File.Exists(Path.Combine(dir, "Itogo.exe"))
             && File.Exists(Path.Combine(dir, "Uninstall.exe"));
+    }
+
+    // После удаления в папке остаются прежние настройки. Иначе программу туда не вернуть.
+    static bool OnlyUserFiles(string dir)
+    {
+        return Directory.EnumerateFileSystemEntries(dir)
+            .All(p => File.Exists(p) && UserFiles.Contains(Path.GetFileName(p), StringComparer.OrdinalIgnoreCase));
     }
 
     static string LinkPath(Environment.SpecialFolder folder)
@@ -204,8 +228,8 @@ static class Setup
         if (from == null)
         {
             string here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            if (!silent && MessageBox.Show("Удалить Itogo?\n\nВаши встречи останутся в папке с записями. "
-                    + "Ключи, настройки, словарь и знакомые голоса будут удалены.", App,
+            if (!silent && MessageBox.Show("Удалить Itogo?\n\nВстречи, настройки, ключи и знакомые голоса останутся на компьютере. "
+                    + @"Профиль хранится в %LOCALAPPDATA%\Itogo\profile.", App,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return 0;
             // свой же exe из папки не удалить, поэтому дальше работает копия
             string copy = Path.Combine(Path.GetTempPath(), "ItogoUninstall.exe");
@@ -220,8 +244,7 @@ static class Setup
         AppRunning(dir, true);
         foreach (string p in Parts) Remove(Path.Combine(dir, p));
         Remove(Path.Combine(dir, "logs"));
-        foreach (string f in new[] { "config.json", "voices.json", "dictionary.json", "series.json",
-                                     "THIRD_PARTY.txt", "Itogo.exe", "Uninstall.exe" })
+        foreach (string f in new[] { "THIRD_PARTY.txt", "Itogo.exe", "Uninstall.exe" })
             File.Delete(Path.Combine(dir, f));
         if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))

@@ -1,6 +1,6 @@
 [project]
 name = "agent-transcribator"
-version = "1.3.2"
+version = "1.12.0"
 description = "Запись встреч и звонков в Windows, расшифровка русской речи по спикерам и ИИ-итоги"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -15,6 +15,8 @@ dependencies = [
     "pystray>=0.19.5",
     "pywebview>=6.2",
     "pillow>=10.0",
+    "ctranslate2>=4.6",
+    "sentencepiece>=0.2.1",
 ]
 
 [project.optional-dependencies]

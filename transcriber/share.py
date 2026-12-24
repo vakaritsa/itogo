@@ -33,10 +33,14 @@ def _duration(text: str) -> str:
     return re.sub(r"0?(\d+)([hms])", lambda m: f"{m[1]} {units[m[2]]}", text)
 
 
-def collect(md: str, parts) -> dict:
-    """Транскрипт → заголовок, подпись и выбранные разделы [(название, строки)]."""
+def collect(md: str, parts, hide=None) -> dict:
+    """Транскрипт → заголовок, подпись и выбранные разделы [(название, строки)].
+
+    hide — регулярка: строки и реплики, где она нашлась, в результат не попадут.
+    """
     fm = parse_frontmatter(md)
-    body = md.split("\n---", 1)[1] if md.startswith("---") else md
+    head, closed, rest = md.partition("\n---")
+    body = rest if md.startswith("---") and closed else md
     found: dict[str, list[str]] = {p: [] for p in PARTS}
     task_done = []
     section, in_turns = None, False
@@ -55,10 +59,15 @@ def collect(md: str, parts) -> dict:
             found[section].append(item)
             if section == "Задачи":
                 task_done.append(line.startswith("- [x] "))
+    if hide is not None:
+        task_done = [done for done, line in zip(task_done, found["Задачи"]) if not hide.search(line)]
+        found = {p: [x for x in lines if not hide.search(x)] for p, lines in found.items()}
     title = fm.get("title") or "Разговор"
     info = [fm.get("source_app", ""), _date(fm.get("date", "")),
             _duration(fm.get("duration", ""))]
     people = fm.get("participants") or speakers(md)
+    if hide is not None:
+        people = [p for p in people if not hide.search(p)]
     return {"title": title, "info": ", ".join(x for x in info if x),
             "people": ", ".join(people),
             "task_done": task_done,
@@ -66,8 +75,8 @@ def collect(md: str, parts) -> dict:
                          for p in PARTS if p in parts and found[p]]}
 
 
-def as_text(md: str, parts) -> str:
-    d = collect(md, parts)
+def as_text(md: str, parts, hide=None) -> str:
+    d = collect(md, parts, hide)
     out = [d["title"], d["info"]]
     if d["people"]:
         out.append(f"Участники: {d['people']}")
@@ -77,7 +86,7 @@ def as_text(md: str, parts) -> str:
     return "\n".join(out) + "\n"
 
 
-def write_txt(md: str, parts, dst: Path) -> Path:
+def write_txt(md: str, parts, dst: Path, hide=None) -> Path:
     """Тот же чистый текст, что в окне «Поделиться», файлом .txt.
 
     С меткой UTF-8 в начале: так кириллицу правильно открывают и старые
@@ -85,7 +94,7 @@ def write_txt(md: str, parts, dst: Path) -> Path:
     """
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(as_text(md, parts), encoding="utf-8-sig")
+    dst.write_text(as_text(md, parts, hide), encoding="utf-8-sig")
     return dst
 
 
@@ -101,8 +110,8 @@ def _p(text: str, size: int = 22, bold: bool = False, before: int = 0,
             f'<w:t xml:space="preserve">{text}</w:t></w:r></w:p>')
 
 
-def write_docx(md: str, parts, dst: Path) -> Path:
-    d = collect(md, parts)
+def write_docx(md: str, parts, dst: Path, hide=None) -> Path:
+    d = collect(md, parts, hide)
     body = [_p(d["title"], size=36, bold=True, after=60),
             _p(d["info"], size=20, color="5A6B70", after=40)]
     if d["people"]:

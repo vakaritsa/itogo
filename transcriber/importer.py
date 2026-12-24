@@ -15,13 +15,14 @@ from .capture.writer import to_wav16k
 
 
 def import_file(src: Path, pending_dir: Path, title: str | None = None,
-                now: datetime | None = None, convert=None) -> Session:
+                now: datetime | None = None, convert=None, *,
+                private: bool = False) -> Session:
     """Ставит файл в очередь. Кидает RuntimeError, если звук не прочитался."""
     src, pending_dir = Path(src), Path(pending_dir)
     convert = convert or to_wav16k
     session = Session.create(pending_dir, now or datetime.now(),
                              source_app=title or src.stem, kind="mic",
-                             capture_mode="import")
+                             capture_mode="import", private=private)
     try:
         convert(src, session.mic_wav)
         with wave.open(str(session.mic_wav), "rb") as f:

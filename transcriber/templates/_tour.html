@@ -1,0 +1,77 @@
+<dialog id="tour" class="tour" aria-label="Что умеет Itogo">
+  <button class="tour-x" id="tour-x" aria-label="Закрыть"><svg class="i"><use href="#i-close"/></svg></button>
+  <div class="track" id="track">
+    <section class="slide" style="--tone:#FFBF24" aria-label="Запись">
+      <div class="scene" aria-hidden="true"><div class="sc">
+        <div class="t-call a pop" style="--t:.1s"><i class="t-dot"></i><b>Идёт запись</b><span class="t-clock"><span>0:42</span></span></div>
+        <div class="t-pane t-log a up" style="--t:.35s">
+          <b>Вы</b><p><i style="--x:0;--w:17;--c:#FFBF24"></i><i style="--x:52;--w:14;--c:#FFBF24"></i><i style="--x:90;--w:9;--c:#FFBF24"></i></p>
+          <b>Анна</b><p><i style="--x:19;--w:22;--c:#FA8A82"></i><i style="--x:68;--w:10;--c:#FA8A82"></i></p>
+          <b>Борис</b><p><i style="--x:42;--w:9;--c:#38C1FF"></i><i style="--x:79;--w:10;--c:#38C1FF"></i></p>
+          <em class="t-head"></em>
+        </div></div></div>
+      <div class="say-it"><h2>Записывает созвон, пока вы говорите</h2>
+        <p>Программа замечает созвон и предлагает запись. Ваш голос и голоса собеседников пишутся отдельно, поэтому потом видно, кто что сказал.</p>
+        <button class="btn" data-go="record">Настроить запись</button></div>
+    </section>
+    <section class="slide" style="--tone:#FA8A82" aria-label="Итоги">
+      <div class="scene" aria-hidden="true"><div class="sc t-two">
+        <div class="t-talk"><i style="--w:92"></i><i style="--w:74"></i><i style="--w:86"></i><i style="--w:58"></i><i style="--w:95"></i><i style="--w:70"></i><i style="--w:82"></i><i style="--w:44"></i></div>
+        <div class="t-pane t-sum a up" style="--t:.9s"><b class="t-title">Созвон с поставщиком</b>
+          <h3 class="a up" style="--t:1.3s">Решения</h3><p class="a up" style="--t:1.45s">Скидка 10 % при предоплате 50 %</p>
+          <h3 class="a up" style="--t:1.8s">Задачи</h3>
+          <p class="t-task a up" style="--t:1.95s"><i style="--t:3s"><svg viewBox="0 0 18 18"><path d="m4.500 9 3 3 6-6.500"/></svg></i>Вы: отправить счёт до пятницы</p>
+          <p class="t-task a up" style="--t:2.15s"><i class="off"></i>Анна: прислать чертёж</p></div></div></div>
+      <div class="say-it"><h2>После созвона итоги уже написаны</h2>
+        <p>Решения, задачи и сроки стоят первыми, весь разговор рядом, любую реплику можно послушать. Итоги пишет ИИ: нужны бесплатный ключ Groq и включённая ИИ-обработка.</p>
+        <button class="btn" data-go="last">Открыть последнюю встречу</button></div>
+    </section>
+    <section class="slide" style="--tone:#38C1FF" aria-label="Перевод">
+      <div class="scene" aria-hidden="true"><div class="sc">
+        <div class="t-pane t-live a up" style="--t:.1s">
+          <div class="t-bar"><span>Живой перевод</span><b class="t-press" style="--t:4s">Чего хочет?</b></div>
+          <div class="t-pair"><span class="a type" style="--t:.5s;--n:34">Could you give us a 10% discount</span><b class="a up" style="--t:1.5s">Можете дать нам скидку 10 %,</b></div>
+          <div class="t-pair"><span class="a type" style="--t:1.9s;--n:28">if we pay 50% in advance?</span><b class="a up" style="--t:2.9s">если мы заплатим 50 % заранее?</b></div>
+          <div class="t-want a up" style="--t:4.5s"><span>Спрашивает:</span> дадите скидку 10 % за предоплату 50 %?</div>
+        </div></div></div>
+      <div class="say-it"><h2>Английский созвон сразу по-русски</h2>
+        <p>Перевод идёт в окне поверх созвона. «Чего хочет?» собирает вопросы и условия собеседника за последние пять минут.</p>
+        <button class="btn" data-go="translate">Настроить перевод</button></div>
+    </section>
+    <section class="slide" style="--tone:#46BE70" aria-label="Диктовка">
+      <div class="scene" aria-hidden="true"><div class="sc">
+        <div class="t-keys a up" style="--t:.1s" id="tour-keys"><kbd>Ctrl</kbd><kbd>Alt</kbd></div>
+        <div class="t-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <p class="t-said a up" style="--t:1s">Созвонимся <s>в среду, нет, извини,</s> в четверг в 15.30</p>
+        <div class="t-pane t-field a up" style="--t:.3s"><span class="a type" style="--t:3.3s;--n:30">Созвонимся в четверг в 15:30.</span></div></div></div>
+      <div class="say-it"><h2>Говорите, а текст печатается сам</h2>
+        <p>Держите <span data-hotkey-name>Ctrl+Alt</span> в почте, мессенджере или документе и отпустите, когда договорите. Оговорки программа уберёт, это можно выключить.</p>
+        <button class="btn" data-go="dictation">Настроить диктовку</button></div>
+    </section>
+    <section class="slide" style="--tone:#B79CF5" aria-label="Вопросы">
+      <div class="scene" aria-hidden="true"><div class="sc">
+        <div class="t-pane t-find a up" style="--t:.1s"><svg class="i"><use href="#i-search"/></svg><span class="a type" style="--t:.6s;--n:32">На какой цене мы остановились?</span></div>
+        <div class="t-pane t-answer a up" style="--t:2.3s"><b>На 21 000 долларов со скидкой 10 %.</b>
+          <p class="a up" style="--t:2.8s"><i></i><span><strong>Анна, 12:40</strong> «…двадцать одна тысяча, и десять процентов скидки, если платите половину сразу»</span></p></div></div></div>
+      <div class="say-it"><h2>Спросите у своих встреч</h2>
+        <p>Напишите вопрос в строке поиска. ИИ ответит с цитатами из встреч, а без ИИ-обработки программа покажет подходящие места. Приватные встречи не участвуют.</p>
+        <button class="btn" data-go="ask">Задать вопрос</button></div>
+    </section>
+    <section class="slide" style="--tone:#5FCBBB" aria-label="Обещания">
+      <div class="scene" aria-hidden="true"><div class="sc">
+        <div class="t-pane t-due a up" style="--t:.1s"><b class="t-title">Анна: отправить чертёж</b>
+          <ol><li class="a up" style="--t:.6s"><span>Созвон 5 декабря</span><b><s style="--t:1.5s">до 8 декабря</s></b></li>
+            <li class="a up" style="--t:1.4s"><span>Созвон 9 декабря</span><b><s style="--t:2.3s">до 12 декабря</s></b></li>
+            <li class="a up" style="--t:2.2s"><span>Созвон 15 декабря</span><b class="now">до 20 декабря</b></li></ol></div></div></div>
+      <div class="say-it"><h2>Помнит, кто что обещал</h2>
+        <p>Перед звонком выберите человека или проект: увидите открытые поручения и последние решения. Как сдвигались сроки, показывает вкладка «Что менялось» в задачах.</p>
+        <button class="btn" data-go="brief">Подготовиться к созвону</button></div>
+    </section>
+  </div>
+  <div class="tour-nav">
+    <button class="round" id="tour-prev" aria-label="Назад"><svg class="i"><use href="#i-prev"/></svg></button>
+    <div class="rail" id="rail"></div>
+    <button class="round" id="tour-again" aria-label="Показать ещё раз" title="Показать ещё раз"><svg class="i"><use href="#i-again"/></svg></button>
+    <button class="round go" id="tour-next">Дальше</button>
+  </div>
+</dialog>
