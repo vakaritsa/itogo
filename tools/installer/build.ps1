@@ -1,7 +1,8 @@
 ﻿# Собирает dist\ItogoSetup.exe — установщик для других людей.
 # Личные настройки и записи в сборку не входят.
+# -Access файл: вписать код доступа к посреднику. Такой установщик нельзя выкладывать в открытый доступ.
 #   pwsh -File tools\installer\build.ps1 [-Work D:\itogo-build]
-param([string]$Work = (Join-Path $env:TEMP 'itogo-build'), [string]$Dist)
+param([string]$Work = (Join-Path $env:TEMP 'itogo-build'), [string]$Dist, [string]$Access)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = (Resolve-Path (Join-Path $here '..\..')).Path
@@ -42,6 +43,7 @@ try {
 New-Item -ItemType Directory -Force (Join-Path $app 'ffmpeg') | Out-Null
 Copy-Item (Get-ChildItem (Join-Path $Work 'ff\imageio_ffmpeg\binaries') -Filter 'ffmpeg*.exe')[0].FullName (Join-Path $app 'ffmpeg\ffmpeg.exe')
 Copy-Item (Join-Path $here 'THIRD_PARTY.txt') $app
+if ($Access) { Copy-Item $Access (Join-Path $app 'access.txt') }
 Remove-Item -Recurse -Force (Join-Path $site 'bin') -ErrorAction SilentlyContinue
 Get-ChildItem $app -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
 

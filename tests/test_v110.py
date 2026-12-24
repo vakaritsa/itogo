@@ -26,7 +26,8 @@ def test_every_setting_has_a_tab():
     tabs = set(re.findall(r"\['(\w+)', '", js[js.index("const SET_TABS"):js.index("let setTab")]))
     assert set(re.findall(r"', null, '(\w+)'\]", body)) <= tabs
     shown = set(re.findall(r"^  \['(\w+)', '", body, re.M))
-    assert set(settings.FIELDS) - shown == {"cloud_proxy", "seen_hints"}   # прокси — своя форма
+    # прокси, код доступа, выбор модели и приватность — свои блоки в «Доступах»
+    assert set(settings.FIELDS) - shown == {"cloud_proxy", "relay_code", "use_relay", "seen_hints", "offline_model", "privacy_mode"}
 
 
 def test_tour_opens_by_itself_only_once(tmp_path, monkeypatch):

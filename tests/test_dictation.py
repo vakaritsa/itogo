@@ -54,7 +54,7 @@ def test_dictation_is_not_a_meeting_and_keeps_system_audio_out(setup, tmp_path):
     d.toggle()
     wait(d)
     assert actions == [("Тест диктовки", (1, 2))]
-    assert not list(tmp_path.iterdir())
+    assert [p.name for p in tmp_path.iterdir()] == ["history"]     # ни звука, ни встречи: только текст в истории
     assert "Тест диктовки" not in repr(d.state.snapshot(False))
     d.copy_last()
     assert actions[-1] == "Тест диктовки"
@@ -148,12 +148,12 @@ def test_manual_only_and_timeout_never_type(setup):
     speak(d, rec)
     d.toggle()
     wait(d)
-    assert len(actions) == 1 and "5 минут" in actions[0]
+    assert len(actions) == 1 and "История" in actions[0]
     d.state.cfg.dictation_auto_insert = True
     speak(d, rec)
     d._timeout(d.job)
     wait(d)
-    assert len(actions) == 2 and "5 минут" in actions[1]
+    assert len(actions) == 2 and "История" in actions[1]
 
 
 def test_privacy_sticks_if_switched_off_before_stop(setup):
@@ -223,7 +223,7 @@ def test_deadline_is_checked_right_before_typing(setup):
     speak(d, rec)
     d.toggle()
     wait(d)
-    assert len(actions) == 1 and "5 минут" in actions[0]
+    assert len(actions) == 1 and "История" in actions[0]
 
 
 def test_failed_speech_can_be_recognized_again_without_typing(setup):
@@ -398,20 +398,24 @@ def test_edit_needs_cloud_and_respects_privacy(editing):
     assert d.phase == "idle" and "приватный" in actions[0] and not asked
 
 
-def test_history_only_by_choice_and_erased_by_cancel(setup):
+def test_history_keeps_text_even_if_the_field_refused_it(setup):
     d, rec, actions = setup
 
     def say():
         speak(d, rec)
         d.toggle()
         wait(d)
+    d.state.cfg.dictation_history = False
     say()
-    assert not d.history
+    assert not d.history.items()
     d.state.cfg.dictation_history = True
     say()
-    assert [x["text"] for x in d.history] == ["Тест диктовки"]
-    d.cancel()
-    assert not d.history
+    assert [(x["text"], x["inserted"]) for x in d.history.items()] == [("Тест диктовки", True)]
+    d.desktop.insert = lambda *a: False
+    say()
+    assert [x["inserted"] for x in d.history.items()] == [False, True] and "История" in actions[-1]
+    d.cancel()                                       # отмена и выход из программы историю не стирают
+    assert len(d.history.items()) == 2
 
 
 def test_selection_is_checked_at_the_very_last_moment(editing):
@@ -438,7 +442,7 @@ def test_private_dictation_is_not_kept_in_history(setup):
     speak(d, rec)
     d.toggle()
     wait(d)
-    assert d.last and not d.history
+    assert d.last and not d.history.items()
 
 
 def test_cancel_while_rereading_the_selection(editing):

@@ -63,3 +63,25 @@ def open_cloud(request: urllib.request.Request, *, timeout: float,
     handler = _ExplicitProxyHandler({"http": host_port, "https": host_port})
     return urllib.request.build_opener(handler, _ProxyRedirectHandler()).open(
         request, timeout=timeout)
+
+
+class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            fp.close()
+            raise urllib.error.URLError("Недопустимый адрес перенаправления")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_download(request: urllib.request.Request, *, timeout: float, cloud_proxy: str = ""):
+    """Открытый файл без ключей. Хранилище моделей отдаёт его с другого адреса, поэтому
+    перенаправление разрешено, но только по https; подлинность проверяет отпечаток."""
+    try:
+        proxy = validate_proxy(cloud_proxy)
+    except ValueError as error:
+        raise urllib.error.URLError(str(error)) from error
+    handlers = [_HttpsRedirect()]
+    if proxy:
+        host_port = urllib.parse.urlsplit(proxy).netloc
+        handlers.append(_ExplicitProxyHandler({"http": host_port, "https": host_port}))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)

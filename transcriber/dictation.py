@@ -5,9 +5,8 @@ import copy
 import logging
 import threading
 import time
-from collections import deque
-from datetime import datetime
 
+from .history import Said, folder
 from .hotkeys import chosen
 
 MAX_SECONDS = 120
@@ -36,7 +35,7 @@ class Dictation:
         self.transcribe, self.notify, self.clock = transcribe, notify, clock
         self.lock = threading.RLock()
         self.phase = "idle"
-        self.last = ""
+        self.last, self.last_id = "", ""
         self.expires = 0
         self.started = 0
         self.job = None
@@ -48,7 +47,7 @@ class Dictation:
         self.closing = False
         self.audio = None            # звук неудавшейся диктовки, только в памяти
         self.forget = None
-        self.history: deque = deque(maxlen=20)
+        self.history = Said(folder(state.cfg) / "dictations.jsonl")
         self.selection = None        # чтение выделенного, если диктуют команду правки
         self.edit = None
         self.english = False         # эту диктовку перевести на английский
@@ -156,6 +155,31 @@ class Dictation:
             self.forget.daemon = True
             self.forget.start()
 
+    def _log(self, text, job) -> str:
+        """В историю — до вставки. Сказанное в приватном режиме не храним."""
+        keep = self.state.cfg.dictation_history and not job.privacy_mode
+        self.last_id = self.history.add(text) if keep else ""
+        return self.last_id
+
+    def forget_said(self, id=None) -> None:
+        """Удалить из истории одну диктовку или все — и ту же фразу из памяти."""
+        with self.lock:
+            if id is None:
+                self.history.clear()
+            else:
+                self.history.delete(id)
+            if id is None or id and id == self.last_id:
+                self.last = ""
+
+    def _landed(self, kept) -> None:
+        if kept:
+            self.history.inserted(kept)
+
+    @staticmethod
+    def _where(kept) -> str:
+        return ("Скопируйте его в Itogo: «История», вкладка «Диктовки»." if kept else
+                "В течение 5 минут его можно взять в меню Itogo: «Скопировать диктовку».")
+
     def protect(self):
         with self.lock:
             if self.job:
@@ -171,6 +195,9 @@ class Dictation:
             if self.running:
                 self.notify("Предыдущая диктовка ещё обрабатывается.")
                 return
+            job = _Privacy(self.state.cfg.always_on)     # до начала записи: режим могут тут же выключить
+            if job.privacy_mode:
+                job.blocked.set()
             rec = self.state.recorder
             target = self.desktop.foreground()
             if rec is None or not rec.start_dictation():
@@ -179,9 +206,7 @@ class Dictation:
             self.target, self.recorder, self.english = target, rec, False
             find = getattr(self.desktop, "field", None)
             self.field = find(target) if find else None
-            self.job = _Privacy(self.state.cfg.always_on)
-            if self.job.privacy_mode:
-                self.protect()
+            self.job = job
             self.started = self.clock()
             self.phase = "listen"
             self.timer = threading.Timer(MAX_SECONDS, self._timeout, (self.job,))
@@ -246,6 +271,7 @@ class Dictation:
             if job is not self.job or self.stop.is_set():
                 return
             self._keep(new)
+            kept = self._log(new, job)
         self.insert_before = self.clock() + INSERT_SECONDS
         allowed = lambda: (job is self.job and not self.stop.is_set()   # noqa: E731
                            and self.clock() < self.insert_before)
@@ -257,11 +283,12 @@ class Dictation:
                             and allowed())       # чтение могло занять секунду
             try:
                 if self.desktop.insert(new, target, same):
+                    self._landed(kept)
                     return
             except OSError:
                 pass
         if job is self.job:
-            self.notify("Правка готова, но в поле не вставлена. В меню Itogo выберите «Скопировать диктовку».")
+            self.notify("Правка готова, но в поле не вставлена. " + self._where(kept))
 
     def _process(self, pcm, cfg, target, reader=None, english=False):
         job, field, sure = cfg.always_on, self.field if target else None, True
@@ -287,24 +314,23 @@ class Dictation:
                     self.notify("Речь не распознана. Попробуйте ещё раз.")
                     return
                 self._keep(text)
-                if self.state.cfg.dictation_history and not job.privacy_mode:
-                    self.history.appendleft({"at": datetime.now().strftime("%H:%M"), "text": text})
+                kept = self._log(text, job)
             # Без блокировки: пока ждём отпускания клавиш, отмена должна сработать.
             # Поле проверяем первым: это до полусекунды, и отменить могли за это время.
             allowed = lambda: ((field is None or field.same()) and job is self.job   # noqa: E731
                                and not self.stop.is_set() and self.clock() < self.insert_before)
             if not sure:
-                self.notify("Проверьте числа в переводе. В поле он не вставлен: "
-                            "в меню Itogo выберите «Скопировать диктовку».")
+                self.notify("Проверьте числа в переводе. В поле он не вставлен. " + self._where(kept))
                 return
             if target and allowed() and self.state.cfg.dictation_auto_insert:
                 try:
                     if self.desktop.insert(text, target, allowed):
+                        self._landed(kept)
                         return
                 except OSError:
                     pass
             if job is self.job:
-                self.notify("Текст доступен 5 минут. В меню Itogo выберите «Скопировать диктовку».")
+                self.notify("Текст не вставлен в поле. " + self._where(kept))
         except Exception as exc:
             # Ответы провайдера и текст не должны попадать в журнал ошибок.
             logging.warning("Диктовка: %s", type(exc).__name__)
@@ -332,7 +358,6 @@ class Dictation:
                 self.recorder.take_dictation()
             self.phase, self.job, self.selection = "idle", None, None
             self._keep()
-            self.history.clear()
 
     def retry(self):
         """Ещё раз распознать звук после сбоя. Текст не вводится: поле уже другое."""

@@ -99,9 +99,14 @@ def write_txt(md: str, parts, dst: Path, hide=None) -> Path:
 
 
 def _p(text: str, size: int = 22, bold: bool = False, before: int = 0,
-       after: int = 100, color: str = "", indent: bool = False) -> str:
+       after: int = 100, color: str = "", indent: bool = False,
+       lead: str = "") -> str:
     # символы, запрещённые в XML, сделали бы файл нечитаемым для Word
-    text = escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text))
+    text_raw = text
+    text = escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text))
+    if lead:                             # имя говорящего — жирным, речь — обычным
+        head, close = _p(lead, size, True, before, after, color, indent), "</w:p>"
+        return head.removesuffix(close) + _p(text_raw, size).partition("</w:pPr>")[2]
     run = ("<w:b/>" if bold else "") + (f'<w:color w:val="{color}"/>' if color else "")
     ind = '<w:ind w:left="360" w:hanging="240"/>' if indent else ""
     return (f'<w:p><w:pPr><w:spacing w:before="{before}" w:after="{after}"/>{ind}</w:pPr>'
@@ -123,7 +128,9 @@ def write_docx(md: str, parts, dst: Path, hide=None) -> Path:
                      for item, done in zip(items, d["task_done"])]
         else:
             mark = "" if name == "Разговор" else "• "
-            body += [_p(mark + x, indent=bool(mark)) for x in items]
+            for x in items:
+                who = re.match(r"(.+? \([\d:]+\):) (.*)", x, re.S) if name == "Разговор" else None
+                body.append(_p(who[2], lead=who[1] + " ") if who else _p(mark + x, indent=bool(mark)))
     ns = "http://schemas.openxmlformats.org"
     document = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 f'<w:document xmlns:w="{ns}/wordprocessingml/2006/main"><w:body>'

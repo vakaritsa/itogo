@@ -2,7 +2,7 @@ import pytest
 
 from transcriber import dictation_stt as stt
 from transcriber.config import Config
-from transcriber.transcribe import Segment
+from transcriber.transcribe import ModelMissing, Segment
 
 
 def test_silence_never_sent(monkeypatch):
@@ -36,7 +36,7 @@ def test_private_local_fallback(monkeypatch):
         assert settings.always_on.privacy_mode
         calls.append(settings.model_size)
         if settings.model_size == "small":
-            raise RuntimeError("Модель отсутствует в локальном кэше")
+            raise ModelMissing
         return [Segment(0, 1, "Согласовано")]
     monkeypatch.setattr("transcriber.transcribe.transcribe", local)
     monkeypatch.setattr(stt, "chat_json", lambda *a, **k: pytest.fail("network"))

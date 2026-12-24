@@ -10,6 +10,7 @@ import urllib.request
 
 from .cloud import open_cloud
 from .privacy import enabled
+from .relay import route
 
 USER_AGENT = "AgentTranscribator/0.3"
 
@@ -42,7 +43,9 @@ def check(name: str, value: str, opener=None, *, cfg=None) -> bool:
     try:
         if enabled(cfg):
             return False
-        response = (open_cloud(req, timeout=15, cloud_proxy=getattr(cfg, "cloud_proxy", ""))
+        # посредник пускает только к Groq и Deepgram
+        path = getattr(cfg, "cloud_proxy", "") if name == "hf_token" else route(cfg)
+        response = (open_cloud(req, timeout=15, cloud_proxy=path)
                     if opener is None else opener(req, timeout=15))
         with response:
             return True
@@ -76,3 +79,19 @@ def store(cfg, name: str, value: str, check_fn=None, save_fn=None) -> dict:
     setattr(cfg, name, value)
     (save_fn or save_config)(cfg)
     return {"checked": checked, "keys": public(cfg)}
+
+
+def reach(cfg, opener=None) -> list[dict]:
+    """Пускает ли сеть к сервисам. Запрос без ключа: отказ «кто вы?» (401) значит, что дорога открыта."""
+    out = []
+    for name, title in (("groq_api_key", "Groq"), ("deepgram_api_key", "Deepgram")):
+        req = urllib.request.Request(SERVICES[name][0], headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with (opener or open_cloud)(req, timeout=10, cloud_proxy=route(cfg)):
+                state = "ok"
+        except urllib.error.HTTPError as e:
+            state = "ok" if e.code in (400, 401) else "denied" if e.code in (403, 451) else "trouble"
+        except OSError as e:             # посредник отвечает на CONNECT: 407 — не узнал код
+            state = "code" if "407" in str(e) else "closed"
+        out.append({"name": title, "state": state})
+    return out

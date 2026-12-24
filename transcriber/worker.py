@@ -7,6 +7,7 @@ import logging
 import shutil
 import tempfile
 import time
+import zlib
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -19,7 +20,7 @@ from .capture.writer import to_opus
 from .cleanup import clean_segments, drop_echo, keep_voiced_segments
 from .config import load_config
 from .journal import parse_frontmatter
-from .merge import merge_tracks
+from .merge import assign_speaker, merge_tracks
 from .privacy import is_private, local_only
 from .store.obsidian import labels, render, target_path
 from .work_queue import (
@@ -48,6 +49,8 @@ MIN_VOICED_SEC = 1.0
 # Звук компьютера в паузах — цифровой ноль, поэтому порог ниже, чем у
 # микрофона: тихий собеседник не должен попасть в «тишину».
 SYS_NOISE_FLOOR = 40.0
+# Второй голос в микрофоне короче этого — оговорка диаризации, а не собеседник.
+MIN_SECOND_VOICE_SEC = 2.0
 # Временный звук лежит внутри записи: после обрыва процесса он не останется в %TEMP%
 # и удалится вместе с ней.
 WORK = ".work-"
@@ -305,6 +308,34 @@ def _pack_talk(wav: Path, frames: list[float], tmp: Path):
     return packed, pieces
 
 
+def _room_voices(wav: Path, frames: list[float] | None, session: Session, tmp: Path, cfg,
+                 diarized_fn, to_opus_fn, refine_fn) -> tuple[list, list, str] | None:
+    """Все голоса из микрофона, когда компьютер молчал. None — облако ничего не дало.
+
+    Реплики спикеров пустые, если голос один: тогда это владелец.
+    """
+    talk, pieces = _pack_talk(wav, frames, tmp) if frames is not None else (wav, None)
+    # склейка зависит от настроек: ответ на другую склейку к этой не подходит
+    name = "mic-voices" + (f"-{zlib.crc32(repr(pieces).encode()):08x}" if pieces else "")
+    got, _ = _transcribe_diarized(talk, name, session, tmp, cfg, diarized_fn, to_opus_fn)
+    if got is None or not got[0]:
+        return None
+    segments, turns, engine = got
+    if pieces:
+        segments = speechpack.unpack(segments, pieces, gap_sec=speechpack.TALK_GAP_SEC)
+        turns = speechpack.unpack_turns(turns, pieces)
+    if engine == "deepgram" and refine_fn is not None:
+        turns = refine_fn(wav, turns, segments, tmp)
+    said: dict[str, float] = {}
+    if turns:                           # считаем слова: реплика включает и паузы
+        for w in [w for s in segments for w in s.words or [s]]:
+            who = assign_speaker(w, turns)
+            said[who] = said.get(who, 0.0) + w.end - w.start
+    if len(said) < 2 or sorted(said.values())[-2] < MIN_SECOND_VOICE_SEC:
+        turns = []
+    return segments, turns, engine
+
+
 def _default_stt(path: Path, cfg, **kw):
     from .stt.router import transcribe_segments
 
@@ -436,22 +467,6 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
         sys_turns: list = []
         engines: list[str] = []
 
-        # молчащие дорожки не распознаём — Whisper на тишине выдумывает текст
-        if own_wav is not None and own_wav.exists():
-            mic_frames = (voiced_frames(
-                own_wav, noise_floor=getattr(cfg.always_on, "noise_floor", NOISE_FLOOR))
-                if scan_mic_frames else None)
-            mic_voiced = (len(mic_frames) * 0.03 if mic_frames is not None
-                          else voiced_fn(own_wav))
-            if mic_voiced >= MIN_VOICED_SEC:
-                if mic_frames is not None:
-                    mic_segments, eng = _transcribe_speech(
-                        own_wav, mic_frames, session, tmp, cfg, stt_fn, to_opus_fn)
-                    mic_segments = keep_voiced_segments(mic_segments, mic_frames)
-                else:
-                    mic_segments, eng = _transcribe_track(
-                        own_wav, "mic", session, tmp, cfg, stt_fn, to_opus_fn)
-                engines.append(eng)
         talk_frames = None
         if others_wav.exists() and scan_mic_frames:
             floor = getattr(cfg.always_on, "noise_floor", NOISE_FLOOR)
@@ -460,6 +475,40 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
                 else min(floor, SYS_NOISE_FLOOR))
         talk_voiced = (len(talk_frames) * 0.03 if talk_frames is not None
                        else voiced_fn(others_wav) if others_wav.exists() else 0.0)
+        # Компьютер молчал: разговор шёл рядом или по телефону, и собеседник тоже
+        # в микрофоне. Делим голоса; облако не ответило — дорожка идёт как «Вы».
+        alone = own_wav is not None and talk_voiced < MIN_VOICED_SEC and diarized_fn is not None
+        room = None
+
+        # молчащие дорожки не распознаём — Whisper на тишине выдумывает текст
+        if own_wav is not None and own_wav.exists():
+            mic_frames = (voiced_frames(
+                own_wav, noise_floor=getattr(cfg.always_on, "noise_floor", NOISE_FLOOR))
+                if scan_mic_frames else None)
+            mic_voiced = (len(mic_frames) * 0.03 if mic_frames is not None
+                          else voiced_fn(own_wav))
+            if mic_voiced >= MIN_VOICED_SEC and alone:
+                room = _room_voices(own_wav, mic_frames, session, tmp, cfg,
+                                    diarized_fn, to_opus_fn, refine_fn)
+            if room is not None:
+                heard, sys_turns, eng = room
+                if sys_turns:
+                    sys_segments = heard
+                else:
+                    mic_segments = heard
+                engines.append(eng)
+            elif mic_voiced >= MIN_VOICED_SEC:
+                if alone:               # Deepgram уже ответил: второй раз не платим
+                    cfg = copy.copy(cfg)
+                    cfg.diarization_engine = "pyannote"
+                if mic_frames is not None:
+                    mic_segments, eng = _transcribe_speech(
+                        own_wav, mic_frames, session, tmp, cfg, stt_fn, to_opus_fn)
+                    mic_segments = keep_voiced_segments(mic_segments, mic_frames)
+                else:
+                    mic_segments, eng = _transcribe_track(
+                        own_wav, "mic", session, tmp, cfg, stt_fn, to_opus_fn)
+                engines.append(eng)
         if talk_voiced >= MIN_VOICED_SEC:
             # долгие паузы не отправляем: меньше минут — меньше лимитов
             talk_wav, pieces = (_pack_talk(others_wav, talk_frames, tmp)
@@ -490,6 +539,10 @@ def _recognize(session: Session, cfg, meta: dict, started: datetime,
             engines.append(eng)
         engine = "+".join(dict.fromkeys(engines)) or "none"
 
+    # по этой пометке голоса слушают в той дорожке, где они звучат
+    voices_in = "mic" if room is not None and sys_turns else None
+    if meta.get("voices_in") != voices_in:
+        session.update_meta(voices_in=voices_in)
     mic_segments = clean_segments(mic_segments)
     sys_segments = clean_segments(sys_segments)
     mic_segments = drop_echo(mic_segments, sys_segments)

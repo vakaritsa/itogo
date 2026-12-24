@@ -175,7 +175,8 @@ class Config:
     dictation_phrases: str = ""          # быстрые фразы: строки «моя подпись = С уважением,\\nАнна»
     share_words: str = ""                # свои слова, о которых предупредить перед отправкой
     seen_hints: str = ""                 # показанные подсказки через запятую: tour, dict
-    dictation_history: bool = False      # помнить последние диктовки до выхода из программы
+    dictation_history: bool = True       # хранить последние диктовки на этом компьютере
+    live_history: bool = True            # хранить текст живого перевода
     dictation_model: str = "whisper-large-v3-turbo"
     # отдельная модель: быстрее, и её лимит не отнимает итоги у встреч
     dictation_ai_model: str = "openai/gpt-oss-20b"
@@ -188,6 +189,8 @@ class Config:
     offline_model: str = "small"         # в офлайне важнее скорость, чем качество
     always_on: AlwaysOn = field(default_factory=AlwaysOn)
     cloud_proxy: str = ""
+    use_relay: bool = False              # к Groq и Deepgram через посредника, см. relay.py
+    relay_code: str = ""                 # код доступа, наружу не показывается
 
     @property
     def speakers(self) -> int | None:
@@ -215,6 +218,23 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     known = {f for f in Config.__dataclass_fields__} - {"always_on"}
     cfg = Config(**{k: v for k, v in data.items() if k in known})
     cfg.always_on = ao
+    return cfg
+
+
+def seed_access(cfg: Config, path: Path = ROOT / "access.txt", save=None) -> Config:
+    """Установщик для коллег несёт код доступа с собой: перенести в профиль и стереть."""
+    if not path.is_file():
+        return cfg
+    from .relay import parse
+
+    try:
+        code = "".join(path.read_text(encoding="utf-8-sig").split())
+        parse(code)
+        cfg.relay_code, cfg.use_relay = code, True
+        (save or save_config)(cfg)
+        path.unlink()
+    except (OSError, ValueError):            # без кода программа тоже должна запуститься
+        pass
     return cfg
 
 

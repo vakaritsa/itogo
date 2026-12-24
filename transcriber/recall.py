@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .ai.llm import LLMError, chat_json
 from .privacy import is_private, require_cloud
+from .relay import route
 
 MAX_QUESTION = 300
 MAX_CHARS = 8000                 # около 3500 токенов: у Groq бесплатно 8000 в минуту
@@ -157,7 +158,7 @@ def ask(root: Path, question: str, cfg, chat=chat_json, cloud: bool = True, rel:
     got = chat([{"role": "system", "content": _PROMPT},
                 {"role": "user", "content": json.dumps(body, ensure_ascii=False)}],
                cfg.groq_api_key, cfg.dictation_ai_model, retries=1, sleep=lambda _: None, timeout=SECONDS,
-               cloud_proxy=cfg.cloud_proxy, before_send=lambda: require_cloud(cfg))
+               cloud_proxy=route(cfg), before_send=lambda: require_cloud(cfg))
     if not isinstance(got, dict):
         raise LLMError("ответ непригоден")
     answer, ids = got.get("answer"), got.get("used")

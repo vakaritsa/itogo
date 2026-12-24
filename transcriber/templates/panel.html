@@ -9,6 +9,8 @@
 <body data-s="idle"{% if intro %} data-intro{% endif %}{% if tour %} data-tour{% endif %}>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <symbol id="i-search" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 4 4"/></symbol>
+  <symbol id="i-key" viewBox="0 0 18 18"><circle cx="6" cy="12" r="3.5"/><path d="M8.5 9.5 15.5 2.500M12 6l2.5 2.5"/></symbol>
+  <symbol id="i-keys" viewBox="0 0 18 18"><rect x="1.5" y="4.5" width="15" height="9" rx="2"/><path d="M4.5 7.500h.01M7.5 7.500h.01M10.5 7.500h.01M13.5 7.500h.01M6 10.500h6"/></symbol>
   <symbol id="i-mic" viewBox="0 0 18 18"><rect x="6.5" y="2" width="5" height="8.5" rx="2.5"/><path d="M3.5 8.5a5.5 5.5 0 0 0 11 0M9 14v2.5"/></symbol>
   <symbol id="i-file" viewBox="0 0 18 18"><path d="M4 2.5h6l4 4v9H4zM10 2.5v4h4"/></symbol>
   <symbol id="i-gear" viewBox="0 0 18 18"><path d="M2 5h7M13 5h3M2 13h3M9 13h7"/><circle cx="11" cy="5" r="2"/><circle cx="7" cy="13" r="2"/></symbol>
@@ -16,15 +18,16 @@
   <symbol id="i-folder" viewBox="0 0 18 18"><path d="M2 4.5h5l1.5 2H16v8H2z"/></symbol>
   <symbol id="i-share" viewBox="0 0 18 18"><path d="M3 10v5h12v-5M9 11V2.5M5.5 6 9 2.5 12.5 6"/></symbol>
   <symbol id="i-more" viewBox="0 0 18 18"><path d="M4 9h.01M9 9h.01M14 9h.01" stroke-width="2.6"/></symbol>
-  <symbol id="i-play" viewBox="0 0 18 18"><path d="M6 3.5v11l8.500-5.500z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 18 18"><path d="M6 3.5v11l8.5-5.500z"/></symbol>
   <symbol id="i-tasks" viewBox="0 0 18 18"><path d="m2.5 5 1.5 1.5 3-3M2.5 12l1.5 1.5 3-3M9 5h6.5M9 12h6.5"/></symbol>
-  <symbol id="i-lang" viewBox="0 0 18 18"><path d="M2 4.500h7.500M5.700 2.500v2M8 4.500c-.6 3-2.600 5.200-5.500 6.500M3.700 7c1 1.800 2.400 3 4.300 3.800M8.500 15.500l3.300-8 3.300 8M9.600 13h4.400"/></symbol>
+  <symbol id="i-lang" viewBox="0 0 18 18"><path d="M2 4.500h7.500M5.700 2.500v2M8 4.500c-.6 3-2.600 5.200-5.5 6.500M3.700 7c1 1.800 2.400 3 4.300 3.800M8.5 15.500l3.300-8 3.300 8M9.600 13h4.400"/></symbol>
   <symbol id="i-down" viewBox="0 0 18 18"><path d="m5 7 4 4 4-4"/></symbol>
-  <symbol id="i-prep" viewBox="0 0 18 18"><path d="M3 4.500h12v11H3zM3 8h12M6 2.500v3M12 2.500v3M6.500 11.700l1.700 1.600 3.300-3.200"/></symbol>
+  <symbol id="i-prep" viewBox="0 0 18 18"><path d="M3 4.500h12v11H3zM3 8h12M6 2.500v3M12 2.500v3M6.5 11.700l1.700 1.600 3.300-3.200"/></symbol>
   <symbol id="i-spark" viewBox="0 0 18 18"><path d="M8 3c.6 3.400 1.900 4.700 5.200 5.300C9.900 8.900 8.600 10.200 8 13.600 7.400 10.200 6.100 8.900 2.800 8.300 6.100 7.700 7.400 6.400 8 3zM14 11.500v4M12 13.500h4"/></symbol>
-  <symbol id="i-help" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.500"/><path d="M7 7.300a2 2 0 1 1 2.900 1.800c-.6.300-.9.700-.9 1.300M9 12.700h.01"/></symbol>
-  <symbol id="i-again" viewBox="0 0 18 18"><path d="M14.500 9a5.500 5.500 0 1 1-1.700-4M13 2.500V5.300h-2.800"/></symbol>
+  <symbol id="i-help" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5"/><path d="M7 7.300a2 2 0 1 1 2.900 1.800c-.6.300-.9.700-.9 1.300M9 12.700h.01"/></symbol>
+  <symbol id="i-again" viewBox="0 0 18 18"><path d="M14.5 9a5.5 5.5 0 1 1-1.700-4M13 2.500V5.300h-2.800"/></symbol>
   <symbol id="i-prev" viewBox="0 0 18 18"><path d="m11 4-5 5 5 5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5"/><path d="M9 5.2V9l2.6 1.7"/></symbol>
   <symbol id="i-next" viewBox="0 0 18 18"><path d="m7 4 5 5-5 5"/></symbol>
   <symbol id="i-close" viewBox="0 0 18 18"><path d="m4.5 4.5 9 9M13.5 4.5l-9 9"/></symbol>
 </defs></svg>
@@ -52,7 +55,8 @@
   <button class="translate" id="live-btn"><svg class="i"><use href="#i-lang"/></svg><span><b>Живой перевод</b><small>Английский созвон по-русски</small></span></button>
   <div class="library-nav">
     <button class="nav" id="brief-btn" aria-pressed="false"><svg class="i"><use href="#i-prep"/></svg>Подготовка к созвону</button>
-    <button class="nav" id="overview-btn" aria-pressed="false"><svg class="i"><use href="#i-tasks"/></svg>Задачи и договорённости</button></div>
+    <button class="nav" id="overview-btn" aria-pressed="false"><svg class="i"><use href="#i-tasks"/></svg>Задачи и договорённости</button>
+    <button class="nav" id="history-btn" aria-pressed="false"><svg class="i"><use href="#i-clock"/></svg>История</button></div>
   <div class="search"><svg class="i"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Найти или спросить" aria-label="Поиск по тексту встреч или вопрос к ним" aria-describedby="ask-btn"></div>
   <button class="ask-row" id="ask-btn" aria-pressed="false" hidden><svg class="i"><use href="#i-spark"/></svg><span id="ask-label"></span></button>
   <div class="scroll"><div id="queue"></div><div id="entries"></div></div>

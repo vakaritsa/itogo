@@ -20,6 +20,7 @@ from ..journal import (clean_title, parse_frontmatter, rename_file, replace_spea
                        set_title, track_entry)
 from ..tasks import merge_tasks, read_tasks, task_line
 from .llm import Chat, LLMError
+from ..relay import route
 
 RAW_DIR = "_raw"
 CHUNK_CHARS = 3500          # ~1–1.5 тыс. токенов: влезает в минутный лимит с ответом
@@ -403,7 +404,7 @@ def make_chat(cfg) -> Chat:
 
     return Chat(cfg.groq_api_key, list(getattr(cfg, "ai_models", None)
                                        or ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]),
-                cloud_proxy=getattr(cfg, "cloud_proxy", ""),
+                cloud_proxy=route(cfg),
                 before_send=lambda: require_cloud(cfg))
 
 

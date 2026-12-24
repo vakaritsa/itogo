@@ -24,7 +24,7 @@ def test_daily_call_is_noticed_named_and_reused(tmp_path, monkeypatch):
     for day, t in ((7, "10:07"), (8, "10:00"), (9, "10:01")):
         meeting(tmp_path, day, t, crew)
     meeting(tmp_path, 9, "15:05", ["Спикер 1", "Вы"])
-    meeting(tmp_path, 8, "10:30", ["Стас", "Вы"])               # то же время, другие люди
+    meeting(tmp_path, 8, "10:30", ["Глеб", "Вы"])               # то же время, другие люди
     entries = list_entries(tmp_path)
     today = next(e for e in entries if e["date"] == "2026-12-09 10:01")
     s = series.suggest(today, entries)
@@ -46,7 +46,7 @@ def test_daily_call_is_noticed_named_and_reused(tmp_path, monkeypatch):
 def test_not_a_habit_can_be_dismissed(tmp_path, monkeypatch):
     monkeypatch.setattr(series, "STORE", tmp_path / "s.json")
     for day in (7, 8, 9):
-        meeting(tmp_path, day, "12:00", ["Стас", "Вы"])
+        meeting(tmp_path, day, "12:00", ["Глеб", "Вы"])
     entries = list_entries(tmp_path)
     s = series.suggest(entries[0], entries)
     series.ignore(s["key"])

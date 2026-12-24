@@ -1,14 +1,20 @@
 """Настройки, которые меняются из журнала и сразу вступают в силу."""
 from __future__ import annotations
 
+import threading
+
 from . import keys, voices, winshell
 from .cloud import validate_proxy
 from .config import save_config
 from .hotkeys import HotkeyError, chosen, parse
+from .relay import parse as parse_access, tidy
+from .local_tools import WHISPER, can_transcribe, can_voice
 
 # имя → (где лежит, тип, проверка)
 FIELDS = {
     "cloud_proxy": ("root", str, None),
+    "use_relay": ("root", bool, None),
+    "relay_code": ("root", str, None),
     "auto_record": ("always_on", bool, None),
     "detect_meetings": ("always_on", bool, None),
     "auto_record_calls": ("always_on", bool, None),
@@ -22,6 +28,8 @@ FIELDS = {
     "dictation_auto_insert": ("root", bool, None),
     "dictation_format": ("root", bool, None),
     "language": ("root", str, ("ru", "multi")),
+    "offline_model": ("root", str, tuple(WHISPER)),
+    "offline_fallback": ("root", bool, None),
     "live_terms": ("root", str, None),
     "dictation_hotkey": ("root", str, None),
     "dictation_edit_hotkey": ("root", str, None),
@@ -29,6 +37,7 @@ FIELDS = {
     "dictation_phrases": ("root", str, None),
     "share_words": ("root", str, None),
     "dictation_history": ("root", bool, None),
+    "live_history": ("root", bool, None),
     "ai_enabled": ("root", bool, None),
     "ai_summary": ("root", bool, None),
     "voice_names": ("root", bool, None),
@@ -67,14 +76,25 @@ def read(state, autostart_fn=None) -> dict:
     out["english_hotkey_label"] = chosen(english).label if english else "Выключено"
     out["hotkey_label"] = chosen(getattr(state.cfg, "dictation_hotkey", "")).label
     out["output_dir"] = str(ao.root)
+    out["relay_code"] = bool(out["relay_code"])      # сам код наружу не отдаём
     out["keys"] = keys.public(state.cfg)
     out["voices"] = voices.known()
     out["local"] = local_models()
+    out["can_transcribe"] = can_transcribe()
+    out["can_voice"] = can_voice()
     return out
+
+
+_applying = threading.RLock()
 
 
 def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
           autostart_fn=None) -> dict:
+    with _applying:                          # проверка и запись вместе: два окна не соберут невозможное сочетание
+        return _apply(state, changes, save_fn, set_autostart_fn, autostart_fn)
+
+
+def _apply(state, changes: dict, save_fn, set_autostart_fn, autostart_fn) -> dict:
     """Проверить, применить к работающему приложению и сохранить в config.json."""
     save_fn = save_fn or save_config
     set_autostart_fn = set_autostart_fn or winshell.set_autostart
@@ -83,6 +103,16 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
             changes = {**changes, "cloud_proxy": validate_proxy(changes["cloud_proxy"])}
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
+    if changes.get("relay_code"):
+        try:
+            parse_access(changes["relay_code"])
+        except ValueError as exc:
+            raise SettingsError(str(exc)) from exc
+        changes = {**changes, "relay_code": "".join(changes["relay_code"].split())}
+    if changes.get("relay_code") == "":
+        changes = {**changes, "use_relay": False}
+    if changes.get("use_relay") and not changes.get("relay_code", getattr(state.cfg, "relay_code", "")):
+        raise SettingsError("Сначала вставьте код доступа.")
     hotkeys = ("dictation_hotkey", "dictation_edit_hotkey", "dictation_english_hotkey")
     for name in hotkeys:
         if name not in changes or name != "dictation_hotkey" and changes[name] == "":
@@ -119,12 +149,12 @@ def apply(state, changes: dict, save_fn=None, set_autostart_fn=None,
         if name == "autostart":
             continue
         setattr(_target(state, name), name, value)
+    if {"use_relay", "relay_code", "cloud_proxy"} & set(changes):
+        tidy(state.cfg)
     if changes.get("privacy_mode") and getattr(state, "dictation", None):
         state.dictation.protect()
     if changes.get("privacy_mode"):
         state.live_close()
-    if changes.get("dictation_history") is False and getattr(state, "dictation", None):
-        state.dictation.history.clear()
     rec = state.recorder
     if rec is not None:
         if changes.get("privacy_mode") and hasattr(rec, "mark_private"):

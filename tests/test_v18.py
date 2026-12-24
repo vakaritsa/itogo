@@ -98,7 +98,7 @@ def test_text_does_not_go_to_another_field_of_the_page(setup):  # noqa: F811
     ids[0] = (1, 3)
     d.toggle()
     wait(d)
-    assert len(actions) == 1 and "Скопировать" in actions[0]
+    assert len(actions) == 1 and "История" in actions[0]
 
 
 def test_unknown_field_is_not_a_reason_to_refuse():

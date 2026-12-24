@@ -16,11 +16,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.16.0.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.12.0";
+    const string App = "Itogo", Version = "1.16.0";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
@@ -244,7 +244,7 @@ static class Setup
         AppRunning(dir, true);
         foreach (string p in Parts) Remove(Path.Combine(dir, p));
         Remove(Path.Combine(dir, "logs"));
-        foreach (string f in new[] { "THIRD_PARTY.txt", "Itogo.exe", "Uninstall.exe" })
+        foreach (string f in new[] { "THIRD_PARTY.txt", "access.txt", "Itogo.exe", "Uninstall.exe" })
             File.Delete(Path.Combine(dir, f));
         if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))

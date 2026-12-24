@@ -12,7 +12,9 @@ const Tour = (() => {
     slides.forEach((s, n) => { s.classList.toggle('on', n === i); s.querySelector('.say-it').inert = n !== i; });
     steps.forEach((b, n) => { b.className = n < i ? 'past' : ''; n === i ? b.setAttribute('aria-current', 'step') : b.removeAttribute('aria-current'); });
     $('tour-prev').disabled = i === 0;
-    $('tour-next').textContent = i === slides.length - 1 ? 'Готово' : 'Дальше';
+    const last = i === slides.length - 1;
+    $('tour-next').textContent = last ? 'Готово' : 'Дальше';
+    $('tour-x').hidden = last;
   }
   let aim = -1, aimTimer;                          // пока едем к слайду, промежуточные не включаем
   function go(i, jump) {
@@ -38,7 +40,7 @@ const Tour = (() => {
     if (step) { e.preventDefault(); go(at + step); }
   };
   const PLACES = {
-    record: () => settingsAt('record'), translate: () => settingsAt('translate'), dictation: () => settingsAt('dictation'),
+    access: () => settingsAt('access'), record: () => settingsAt('record'), translate: () => settingsAt('translate'), dictation: () => settingsAt('dictation'),
     last: () => entries.length ? openEntry(entries[0].rel) : home(), brief: () => openBrief(), ask: () => { document.body.classList.remove('reading'); $('search').focus(); },
   };
   box.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { box.close(); PLACES[b.dataset.go](); });
@@ -68,6 +70,5 @@ if ('tour' in document.body.dataset) (async () => {
   const now = await api('state?full=false', null, 'GET').catch(() => null);      // последним: запись могла начаться только что
   removeEventListener('pointerdown', touch, true); removeEventListener('keydown', touch, true);
   if (!s || !now || touched || document.querySelector('dialog[open]')) return;
-  const ready = s.privacy_mode || s.keys.deepgram_api_key.set || s.keys.groq_api_key.set;      // сначала ключи
-  if (ready && now.recorder?.state === 'idle' && (now.dictation?.phase ?? 'idle') === 'idle') Tour.open();
+  if (now.recorder?.state === 'idle' && (now.dictation?.phase ?? 'idle') === 'idle') Tour.open();
 })();

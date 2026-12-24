@@ -16,7 +16,7 @@ from fastapi.templating import Jinja2Templates
 from .atomic import lock_for, write_text
 from .capture.recorder import KINDS
 from . import library_api
-from . import brand, keys, sensitive, settings, share, vocab, voices, winshell
+from . import brand, history, keys, local_tools, sensitive, settings, share, vocab, voices, winshell
 from .ai.enhance import raw_path
 from .privacy import enabled, is_private
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
@@ -222,7 +222,7 @@ def build_app(state) -> FastAPI:
                 taken.add(name)
             out.append({"who": who, "guess": name or None, "how": how, "sample": who in parts})
         return {"people": out, "known": voices.known() if use else [],
-                "voice": use and settings.local_models()}
+                "voice": use and local_tools.can_voice()}
 
     @app.get("/api/transcript/sample")
     def api_sample(rel: str, who: str):
@@ -318,7 +318,7 @@ def build_app(state) -> FastAPI:
         own = getattr(state.cfg, "share_words", "")
         hide = sensitive.pattern(own) if body.get("hide") is True else None
         # буфер помнит путь к файлу: другая версия не должна лечь на место скопированной
-        some = "" if parts == list(share.PARTS[:3]) else " — " + ", ".join(parts).lower() if parts else ""
+        some = "" if parts == list(share.PARTS) else " — " + ", ".join(parts).lower() if parts else ""
         stem = path.stem + some + (" (для отправки)" if hide else "")
         if action == "text":
             d = share.collect(md, parts)
@@ -436,7 +436,7 @@ def build_app(state) -> FastAPI:
         from .ai.enhance import parse
 
         if not offline_mt.installed():
-            raise HTTPException(400, "Сначала скачайте модель перевода: Настройки, «Живой перевод с английского».")
+            raise HTTPException(400, "Сначала скачайте модель перевода: Настройки, «Доступы».")
         turns = parse(_entry({"rel": rel}).read_text(encoding="utf-8"))[1]
         english = [i for i, t in enumerate(turns) if offline_mt.is_english(t.text)]
         done = offline_mt.translate([turns[i].text for i in english],
@@ -523,13 +523,59 @@ def build_app(state) -> FastAPI:
     @app.get("/api/dictation/history")
     def dictation_history():
         d = state.dictation
-        return {"items": list(d.history) if d else [], "last": d.recent() if d else ""}
+        return {"on": state.cfg.dictation_history, "items": d.history.items() if d else [],
+                "last": d.recent() if d else ""}
+
+    def _forget_said(id):
+        try:
+            if state.dictation:
+                state.dictation.forget_said(id)
+        except OSError as e:
+            raise HTTPException(409, "Файл истории занят. Повторите через несколько секунд") from e
+        return {"ok": True}
 
     @app.post("/api/dictation/history/clear")
     def dictation_history_clear():
-        if state.dictation:
-            state.dictation.history.clear()
-        return {"ok": True}
+        return _forget_said(None)
+
+    @app.post("/api/dictation/history/delete")
+    def dictation_history_delete(body: dict = Body(default={})):
+        return _forget_said(str(body.get("id", "")))
+
+    # --- история живого перевода ---
+    def _past(id) -> dict:
+        got = history.read_live(state.cfg, id)
+        if got is None:
+            raise HTTPException(404, "Этого перевода уже нет в истории")
+        return got
+
+    @app.get("/api/live/history")
+    def live_history():
+        return {"on": state.cfg.live_history, "items": history.list_live(state.cfg)}
+
+    @app.get("/api/live/history/{id}")
+    def live_history_one(id: str):
+        return _past(id)
+
+    @app.post("/api/live/history/{id}/{action}")
+    def live_history_do(id: str, action: str):
+        got = _past(id)
+        md = history.live_markdown(got)
+        if action == "text":
+            return {"text": share.as_text(md, ("Разговор",))}
+        if action not in ("word", "delete"):
+            raise HTTPException(404, "Нет такого действия")
+        try:
+            if action == "delete":
+                return {"ok": history.delete_live(state.cfg, id)}
+            doc = share.write_docx(md, ("Разговор",), state.cfg.always_on.root / "export"
+                                   / f"Живой перевод {id}.docx")
+            winshell.copy_file(doc)
+            return {"file": doc.name}
+        except PermissionError as e:
+            raise HTTPException(409, "Файл занят другой программой. Закройте его и повторите") from e
+        except (OSError, subprocess.SubprocessError) as e:
+            raise HTTPException(500, f"Не получилось: {e}") from e
 
     # --- живой перевод ---
     @app.get("/live", response_class=HTMLResponse)
@@ -540,18 +586,38 @@ def build_app(state) -> FastAPI:
     def live_status(after: int = 0):
         return state.live_status(after)
 
-    @app.get("/api/translator")
-    def translator_status():
-        from . import offline_mt
+    @app.post("/api/cloud/check")
+    def cloud_check():
+        if enabled(state.cfg):
+            raise HTTPException(400, "Включён режим «Ничего не отправлять в интернет»")
+        return {"services": keys.reach(state.cfg), "proxy": bool(state.cfg.cloud_proxy), "relay": state.cfg.use_relay}
 
-        return offline_mt.status()
+    # --- локальные инструменты ---
+    @app.get("/api/tools")
+    def tools_status():
+        return local_tools.status(state.cfg)
 
-    @app.post("/api/translator/download")
-    def translator_download():
-        from . import offline_mt
+    @app.post("/api/tools/{action}")
+    def tools_action(action: str, body: dict = Body(default={})):
+        name, live = str(body.get("id", "")), state.live
+        try:
+            if action == "get":
+                local_tools.get(name, state.cfg, ready=state.catch_up_voices if name == "voice" else None)
+            elif action == "cancel":
+                local_tools.cancel()
+            elif action == "remove":
+                local_tools.remove(name, state.cfg, live=live is not None and not live.stopped.is_set())
+            else:
+                raise HTTPException(404, "Нет такой команды")
+        except local_tools.ToolError as e:
+            raise HTTPException(409, str(e)) from e
+        return local_tools.status(state.cfg)
 
-        offline_mt.download(state.cfg)
-        return offline_mt.status()
+    @app.post("/api/selfcheck")
+    def self_check():
+        from . import selfcheck
+
+        return {"rows": selfcheck.run(state)}
 
     @app.post("/api/live/reply")
     def live_reply(body: dict = Body(default={})):

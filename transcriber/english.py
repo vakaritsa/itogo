@@ -11,6 +11,7 @@ from collections import Counter
 
 from .ai.llm import LLMError, chat_json
 from .privacy import require_cloud
+from .relay import route
 
 MAX_CHARS = 1500
 SECONDS = 12
@@ -67,7 +68,7 @@ def translate(text: str, cfg, chat=chat_json) -> str:
     out = chat([{"role": "system", "content": _PROMPT + ("; ".join(terms + vocab.keyterms(cfg)[:30]) or "none")},
                 {"role": "user", "content": json.dumps({"speech": text}, ensure_ascii=False)}],
                cfg.groq_api_key, cfg.dictation_ai_model, retries=1, sleep=lambda _: None, timeout=SECONDS,
-               cloud_proxy=cfg.cloud_proxy, before_send=lambda: require_cloud(cfg))
+               cloud_proxy=route(cfg), before_send=lambda: require_cloud(cfg))
     ready = out.get("text") if isinstance(out, dict) else None
     if not isinstance(ready, str) or not ready.strip() or len(re.findall(r"[А-Яа-яЁё]", ready)) > len(ready) / 5:
         raise LLMError("перевод непригоден")

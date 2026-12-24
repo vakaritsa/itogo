@@ -13,7 +13,7 @@ import time
 import pystray
 
 from . import brand, glass
-from .config import ROOT, load_config
+from .config import ROOT, load_config, seed_access
 from .state import AppState
 from .tray_icons import icon_for
 
@@ -339,7 +339,7 @@ def main() -> None:
     from .capture.session import recover_orphans
 
     try:
-        cfg = load_config()
+        cfg = seed_access(load_config())
     except (OSError, ValueError, TypeError, AttributeError):
         import ctypes
 

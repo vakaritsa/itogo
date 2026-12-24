@@ -143,7 +143,6 @@ def snap(turns: list[SpeakerTurn], words: list) -> list[SpeakerTurn]:
 def _analyze(wav: Path, turns: list[SpeakerTurn],
              checkpoint: Path | None = None) -> list[SpeakerTurn]:
     import numpy as np
-    import torch
     from scipy.cluster.hierarchy import fcluster, linkage
 
     from .voices import voice_inference
@@ -159,11 +158,10 @@ def _analyze(wav: Path, turns: list[SpeakerTurn],
             if int(a * rate) >= f.getnframes():
                 continue
             f.setpos(int(a * rate))
-            pcm = np.frombuffer(f.readframes(int((b - a) * rate)), np.int16) / 32768
-            if len(pcm) < rate or np.sqrt((pcm ** 2).mean()) < QUIET:
+            pcm = np.frombuffer(f.readframes(int((b - a) * rate)), np.int16)
+            if len(pcm) < rate or np.sqrt(((pcm / 32768) ** 2).mean()) < QUIET:
                 continue
-            v = infer({"waveform": torch.from_numpy(pcm.astype(np.float32))[None],
-                       "sample_rate": rate})
+            v = infer(pcm)
             if np.isfinite(v).all() and np.linalg.norm(v) > 0:
                 vectors.append(v / np.linalg.norm(v))
                 kept.append(k)

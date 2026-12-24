@@ -73,7 +73,12 @@ class AppState:
         with self._lock:
             if self.live is not None and not self.live.stopped.is_set():
                 return
-            fresh = LiveTranslation(self.cfg)
+            log = None
+            if self.cfg.live_history:
+                from .history import LiveLog, folder
+
+                log = LiveLog(folder(self.cfg) / "live")
+            fresh = LiveTranslation(self.cfg, log=log)
             fresh.start()
             self.live, self._live_run = fresh, self._live_run + 1
             self.recorder.listener = fresh.feed
@@ -88,7 +93,7 @@ class AppState:
                 self.live.stop()
 
     def live_close(self) -> None:
-        """Окно закрыто или включён приватный режим: текст тоже забываем."""
+        """Окно закрыто или включён приватный режим. Текст остаётся только в «Истории»."""
         self.live_stop()
         with self._lock:
             closed, self.live = self.live, None
@@ -270,9 +275,9 @@ class AppState:
 
         from . import voices
         from .journal import rename_everywhere, speakers
-        from .settings import local_models
+        from .local_tools import can_voice
 
-        if not getattr(self.cfg, "voice_names", True) or not (analyze_fn or local_models()):
+        if not getattr(self.cfg, "voice_names", True) or not (analyze_fn or can_voice()):
             return {}
         md = Path(path).read_text(encoding="utf-8")
         session = voices.session_dir(self.cfg.always_on.archive_dir, md)
@@ -299,6 +304,31 @@ class AppState:
         if named:
             logging.info("узнал по голосу: %s", ", ".join(named.values()))
         return named
+
+    def catch_up_voices(self, days: int = 31, analyze_fn=None) -> int:
+        """Модель голосов только что поставили: узнать собеседников в недавних встречах."""
+        import logging
+        from datetime import datetime, timedelta
+
+        from .journal import parse_frontmatter, speakers
+        from .voices import learn, prints, session_dir
+
+        since, done = f"{datetime.now() - timedelta(days=days):%Y-%m-%d}", 0
+        root = Path(self.cfg.always_on.root)
+        for e in reversed(list_entries(root)):       # с ранних: кого запомнили, узнаем в следующих
+            path = root / e["rel"]
+            try:
+                md = path.read_text(encoding="utf-8")
+                if parse_frontmatter(md).get("date", "") < since:
+                    continue
+                session = session_dir(self.cfg.always_on.archive_dir, md)
+                if session is None or prints(session):
+                    continue
+                done += bool(self.name_voices(path, analyze_fn))
+                learn(session, speakers(path.read_text(encoding="utf-8")))
+            except Exception:
+                logging.exception("голоса в прошлой встрече")
+        return done
 
     def retry_ai(self, now: float, enhance_fn=None) -> int:
         """Доделать ИИ-обработку, которую прервал лимит. Не чаще раза в RETRY_AI_SEC."""

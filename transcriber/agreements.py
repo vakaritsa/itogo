@@ -18,6 +18,7 @@ from pathlib import Path
 from .atomic import write_text
 from .config import PROFILE
 from .tasks import _STOP_WORDS
+from .relay import route
 
 STORE = PROFILE / "task_links.json"
 SURE, MAYBE = 0.8, 0.6
@@ -184,7 +185,7 @@ def check_guesses(root: Path, cfg, store: Path | None = None, chat=None) -> int:
              "second": {k: b[k] for k in ("date", "who", "what", "due")}} for i, (_, a, b) in enumerate(pairs)]
     chat = chat or (lambda messages: chat_json(
         messages, cfg.groq_api_key, "openai/gpt-oss-120b", retries=1, timeout=30, sleep=lambda _: None,
-        cloud_proxy=cfg.cloud_proxy, before_send=lambda: require_cloud(cfg)))
+        cloud_proxy=route(cfg), before_send=lambda: require_cloud(cfg)))
     out = chat([{"role": "system", "content": _PROMPT},
                 {"role": "user", "content": json.dumps({"pairs": body}, ensure_ascii=False)}])
     rows = out.get("pairs") if isinstance(out, dict) else None

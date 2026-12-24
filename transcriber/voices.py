@@ -91,9 +91,11 @@ def session_dir(archive: Path, md: str) -> Path | None:
 
 
 def track(session: Path) -> Path:
-    """Дорожка собеседников: у записи «только микрофон» это микрофон."""
+    """Дорожка собеседников: у записи «только микрофон» и телефонного разговора это микрофон."""
     sys_wav = session / "sys.wav"
-    return sys_wav if sys_wav.exists() else session / "mic.wav"
+    if not sys_wav.exists() or _read(session / "meta.json").get("voices_in") == "mic":
+        return session / "mic.wav"
+    return sys_wav
 
 
 def spans_from_text(md: str) -> dict[str, list[list[float]]]:
@@ -199,12 +201,35 @@ def remember(session: Path, md: str, old: str, new: str, store: Path = None) -> 
             _write(session / SPANS, parts)
 
 
+def learn(session: Path, names, store: Path = None) -> list[str]:
+    """Запомнить тех, кого подписали руками, пока считать голоса было нечем.
+
+    Только новых и ни на кого не похожих: ошибочная подпись не должна испортить знакомый голос.
+    «Спикер 1 · часть 2» из старых версий — тоже не имя.
+    """
+    store, new = store or STORE, []
+    with _lock:
+        people, got = _read(store), _read(session / PRINTS)
+        for name in names:
+            if name in got and name != "Вы" and not re.match(r"Спикер \d", name) and name not in people \
+                    and all(similarity(got[name], v) < SAME for p in people.values() for v in p):
+                people[name] = [got[name]]
+                new.append(name)
+        if new:
+            _write(store, people)
+    return new
+
+
 def forget_all(store: Path = None) -> None:
     (store or STORE).unlink(missing_ok=True)
 
 
 # --- расчёт отпечатков ---
 def voice_checkpoint(cfg=None) -> Path:
+    from .local_tools import voice_model
+
+    if own := voice_model():
+        return own
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import HfHubHTTPError
 
@@ -221,18 +246,26 @@ def voice_checkpoint(cfg=None) -> Path:
 
 
 def voice_inference(checkpoint: Path | None = None):
-    disable_telemetry()
-    from pyannote.audio import Inference, Model
-
+    """Функция: звук int16, 16 кГц → вектор голоса."""
     path = checkpoint if checkpoint is not None else voice_checkpoint()
     if not path.is_file():
         raise FileNotFoundError(path)
-    return Inference(Model.from_pretrained(str(path)), window="whole")
+    if path.suffix == ".onnx":
+        from .voice_print import load
+
+        return load(path)
+    disable_telemetry()
+    import numpy as np
+    import torch
+    from pyannote.audio import Inference, Model
+
+    infer = Inference(Model.from_pretrained(str(path)), window="whole")
+    return lambda pcm: infer({"waveform": torch.from_numpy(pcm.astype(np.float32) / 32768)[None],
+                              "sample_rate": 16000})
 
 
 def compute(session: Path, md: str, checkpoint: Path | None = None) -> dict[str, list[float]]:
     import numpy as np
-    import torch
 
     infer = voice_inference(checkpoint)
     out: dict[str, list[float]] = {}
@@ -247,8 +280,7 @@ def compute(session: Path, md: str, checkpoint: Path | None = None) -> dict[str,
                 pcm = np.frombuffer(f.readframes(int((b - a) * rate)), np.int16)
                 if len(pcm) < rate:
                     continue
-                wav = torch.from_numpy(pcm.astype(np.float32) / 32768)[None]
-                v = infer({"waveform": wav, "sample_rate": rate})
+                v = infer(pcm)
                 v = v / (np.linalg.norm(v) or 1)
                 total = v if total is None else total + v
             if total is not None and np.isfinite(total).all():

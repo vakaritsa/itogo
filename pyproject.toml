@@ -1,6 +1,6 @@
 [project]
 name = "agent-transcribator"
-version = "1.12.0"
+version = "1.16.0"
 description = "Запись встреч и звонков в Windows, расшифровка русской речи по спикерам и ИИ-итоги"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -17,13 +17,13 @@ dependencies = [
     "pillow>=10.0",
     "ctranslate2>=4.6",
     "sentencepiece>=0.2.1",
+    "faster-whisper>=1.1.0",
 ]
 
 [project.optional-dependencies]
 # Локальное распознавание и разделение по спикерам (несколько ГБ): нужно для
 # офлайна и приватного режима.
 local = [
-    "faster-whisper>=1.1.0",
     "torch>=2.2.0",
     "torchaudio>=2.2.0",
     "pyannote.audio>=3.1.0",

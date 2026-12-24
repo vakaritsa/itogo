@@ -8,6 +8,7 @@ import json
 
 from .ai.llm import LLMError, chat_json
 from .privacy import require_cloud
+from .relay import route
 
 SECONDS_BACK = 300
 MAX_CHARS = 5000
@@ -47,7 +48,7 @@ def wants(lines, cfg, now=None, chat=chat_json) -> list[dict]:
                 {"role": "user", "content": json.dumps({"lines": [{"id": x.id, "text": x.text} for x in lines]},
                                                        ensure_ascii=False)}],
                cfg.groq_api_key, cfg.dictation_ai_model, retries=1, sleep=lambda _: None, timeout=TIMEOUT,
-               cloud_proxy=cfg.cloud_proxy, before_send=lambda: require_cloud(cfg))
+               cloud_proxy=route(cfg), before_send=lambda: require_cloud(cfg))
     rows = out.get("items") if isinstance(out, dict) else None
     if not isinstance(rows, list):
         raise LLMError("ответ непригоден")

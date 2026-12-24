@@ -21,6 +21,7 @@ from .privacy import CloudBlocked, enabled, require_cloud
 from .stt.deepgram_client import transcribe_file as deepgram_file
 from .stt.groq_client import GroqRateLimited, transcribe_file
 from .stt.router import transcribe_segments
+from .relay import route
 
 AI_SECONDS = 2.5             # дольше ждать правку незачем: человек уже смотрит на поле
 
@@ -50,7 +51,7 @@ def _correct(text: str, cfg) -> str:
                 [{"role": "system", "content": _PROMPT},
                  {"role": "user", "content": json.dumps({"speech": text}, ensure_ascii=False)}],
                 cfg.groq_api_key, cfg.dictation_ai_model, retries=1, sleep=lambda _: None,
-                timeout=AI_SECONDS, cloud_proxy=cfg.cloud_proxy,
+                timeout=AI_SECONDS, cloud_proxy=route(cfg),
                 before_send=lambda: require_cloud(cfg)))
         except CloudBlocked:
             pass
@@ -65,7 +66,7 @@ def _correct(text: str, cfg) -> str:
 
 
 def _local(path, model, cfg):
-    from .transcribe import transcribe as whisper
+    from .transcribe import ModelMissing, transcribe as whisper
 
     local = copy.copy(cfg)
     local.model_size = model
@@ -73,7 +74,7 @@ def _local(path, model, cfg):
         return whisper(path, local)
     except (RuntimeError, FileNotFoundError) as error:
         if (not enabled(cfg) or model == cfg.model_size
-                or not (isinstance(error, FileNotFoundError) or "кэше" in str(error))):
+                or not isinstance(error, (FileNotFoundError, ModelMissing))):
             raise
         # Использовать уже загруженную основную модель без обращения в сеть.
         local.model_size = cfg.model_size
@@ -100,10 +101,10 @@ def transcribe(pcm: bytes, cfg, *, private: bool) -> str:
         if len(voiced_frames(path, noise_floor=run.always_on.noise_floor) or []) < 3:
             return ""
         # человек ждёт у поля: минутных пауз и долгих таймаутов здесь быть не должно
-        groq = partial(transcribe_file, retries=2, timeout=12, max_wait=2, cloud_proxy=run.cloud_proxy,
+        groq = partial(transcribe_file, retries=2, timeout=12, max_wait=2, cloud_proxy=route(run),
                        before_send=lambda: require_cloud(run))
 
-        deepgram = partial(deepgram_file, retries=1, timeout=12, cloud_proxy=run.cloud_proxy,
+        deepgram = partial(deepgram_file, retries=1, timeout=12, cloud_proxy=route(run),
                            before_send=lambda: require_cloud(run))
         # У каждой модели Groq свой лимит, бесплатно — около 100 запросов в сутки.
         # Deepgram последним и только если владелец сам выбрал его для встреч.
@@ -150,7 +151,7 @@ def edit(selection: str, command: str, cfg) -> str:
                      {"role": "user", "content": json.dumps({"selection": selection, "command": command},
                                                            ensure_ascii=False)}],
                     cfg.groq_api_key, "openai/gpt-oss-120b", retries=1, sleep=lambda _: None,
-                    timeout=EDIT_SECONDS, cloud_proxy=cfg.cloud_proxy,
+                    timeout=EDIT_SECONDS, cloud_proxy=route(cfg),
                     before_send=lambda: require_cloud(cfg))
     text = out.get("text") if isinstance(out, dict) else None
     if not isinstance(text, str) or not text.strip():

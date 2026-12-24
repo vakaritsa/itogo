@@ -27,6 +27,7 @@ class Cfg:
         self.always_on = AlwaysOnStub(root)
         self.model_size = "large-v3"
         self.language = "ru"
+        self.dictation_history = True
 
 
 class FakeRecorder:

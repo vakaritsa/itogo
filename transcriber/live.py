@@ -1,7 +1,7 @@
 """Живой перевод созвона: английская речь собеседника → текст и русский перевод.
 
 Звук компьютера идёт потоком в Deepgram. Переводит локальная модель, если она
-скачана: сразу и без лимитов. Иначе — Groq пачками, пока не кончится лимит. Ничего не пишется на диск: текст живёт в памяти до закрытия окна.
+скачана: сразу и без лимитов. Иначе — Groq пачками, пока не кончится лимит. Звук не хранится, текст остаётся в «Истории» (history.py).
 Включается только вручную и не зависит от записи встречи.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 from .capture.vad import is_speech, make_vad
 from .privacy import CloudBlocked, enabled, require_cloud
+from .relay import route
 
 URL = "wss://api.deepgram.com/v1/listen"
 FRAME_SEC = 0.03
@@ -77,7 +78,7 @@ def groq_translate(cfg, blocked: set, before_send):
             try:
                 out = chat_json(messages, cfg.groq_api_key, model, retries=1, timeout=8,
                                 sleep=lambda _: None, before_send=before_send,
-                                cloud_proxy=cfg.cloud_proxy)
+                                cloud_proxy=route(cfg))
             except LLMQuotaExhausted:
                 blocked.add(model)
                 continue
@@ -111,7 +112,7 @@ def _connect(url, key, proxy):
 
 class LiveTranslation:
     def __init__(self, cfg, *, connect=_connect, translate=None, vad=None, clock=time.monotonic,
-                 local=None):
+                 local=None, log=None):
         self.cfg, self.clock, self.connect = cfg, clock, connect
         self.vad = vad or make_vad()
         self.stopped = threading.Event()
@@ -126,6 +127,7 @@ class LiveTranslation:
         self._ids = 0
         self._parts: list[str] = []
         self._pending: list[Line] = []
+        self.log = log               # история на диске, None — не хранить
         self._wake = threading.Event()
         if local is None:
             from .offline_mt import installed
@@ -153,8 +155,21 @@ class LiveTranslation:
 
     def stop(self) -> None:
         self.stopped.set()
-        self.interim = self.interim_ru = ""
+        with self.lock:
+            self._close_phrase()             # недослушанная фраза тоже нужна в истории
         self._wake.set()
+        self._leave()
+
+    def _remember(self, lines) -> None:
+        if self.log is not None:
+            self.log.add(lines)
+
+    def _leave(self) -> None:
+        """Перевод выключен: что не успели перевести, останется на английском."""
+        with self.lock:
+            left, self._pending = self._pending, []
+            for line in left:
+                line.state = "none"
 
     def feed(self, frame: bytes) -> None:
         """Кадр собеседников. Зовёт поток записи, поэтому никогда не ждёт."""
@@ -194,7 +209,7 @@ class LiveTranslation:
         while not self.stopped.is_set():
             try:
                 self._allowed()
-                with self.connect(self._url(), self.cfg.deepgram_api_key, self.cfg.cloud_proxy) as ws:
+                with self.connect(self._url(), self.cfg.deepgram_api_key, route(self.cfg)) as ws:
                     self.error, delay = "", 1.0
                     self._session(ws)
             except CloudBlocked:
@@ -210,6 +225,8 @@ class LiveTranslation:
                     self.error = "Нет связи с Deepgram, переподключаюсь"
             with self.lock:
                 self._close_phrase()
+            if self.stopped.is_set():
+                self._leave()
             self.stopped.wait(delay)
             delay = min(delay * 2, 15)
 
@@ -288,6 +305,7 @@ class LiveTranslation:
         self._ids += 1
         line = Line(self._ids, self.clock() - self.started, text)
         self.lines.append(line)
+        self._remember([line])           # сразу: выход из программы перевода не дождётся
         self._pending.append(line)
         if len(self._pending) > MAX_PENDING:
             self._pending.pop(0).state = "none"
@@ -327,6 +345,7 @@ class LiveTranslation:
                         # пока переводили, фразу могли закончить: старый черновик не нужен
                         if self.interim.startswith(now[:20]):
                             self.interim_ru = got.get(0, "")
+                self._remember([x for x in batch if x.ru])
 
     def _translate_loop(self) -> None:
         from .ai.llm import LLMQuotaExhausted
@@ -367,3 +386,4 @@ class LiveTranslation:
                     for line in batch:
                         line.ru = got.get(line.id, "")
                         line.state = "done" if line.ru else "none"
+                self._remember([x for x in batch if x.ru])

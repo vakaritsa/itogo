@@ -196,4 +196,4 @@ def test_corrections_api_and_last_dictation(tmp_path):
     c, state = client(tmp_path)
     assert c.post("/api/dictionary/corrections", json={"old": "Айгирим тут", "new": "Айгерим тут"}).json()["pairs"]
     assert c.post("/api/dictionary/corrections", json={"old": 1, "new": ""}).status_code == 400
-    assert c.get("/api/dictation/history").json() == {"items": [], "last": ""}
+    assert c.get("/api/dictation/history").json() == {"on": True, "items": [], "last": ""}

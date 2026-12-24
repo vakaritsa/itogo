@@ -9,11 +9,12 @@ resolution-markers = [
 
 [[package]]
 name = "agent-transcribator"
-version = "1.12.0"
+version = "1.16.0"
 source = { editable = "." }
 dependencies = [
     { name = "ctranslate2" },
     { name = "fastapi" },
+    { name = "faster-whisper" },
     { name = "jinja2" },
     { name = "numpy" },
     { name = "pillow" },
@@ -31,7 +32,6 @@ dev = [
     { name = "pytest" },
 ]
 local = [
-    { name = "faster-whisper" },
     { name = "pyannote-audio" },
     { name = "torch" },
     { name = "torchaudio" },
@@ -41,7 +41,7 @@ local = [
 requires-dist = [
     { name = "ctranslate2", specifier = ">=4.6" },
     { name = "fastapi", specifier = ">=0.110.0" },
-    { name = "faster-whisper", marker = "extra == 'local'", specifier = ">=1.1.0" },
+    { name = "faster-whisper", specifier = ">=1.1.0" },
     { name = "jinja2", specifier = ">=3.1.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pillow", specifier = ">=10.0" },

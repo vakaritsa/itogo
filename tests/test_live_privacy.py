@@ -131,7 +131,7 @@ def test_private_whisper_requires_a_locally_available_tokenizer(tmp_path, monkey
     cfg = Config()
     cfg.always_on.privacy_mode = True
 
-    with pytest.raises(RuntimeError, match="локальном кэше"):
+    with pytest.raises(RuntimeError, match="не скачана"):
         transcribe._get_model(cfg)
     assert models == []
 

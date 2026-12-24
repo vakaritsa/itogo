@@ -290,7 +290,7 @@ const rawRel = (rel) => rel.replace(/([^/]+)$/, '_raw/$1');
 const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
 let showRaw = false, aiState = { working: [], errors: {} }, ask = 0;
 function setPressedView(id) {
-  ['gear', 'dict-btn', 'overview-btn', 'brief-btn', 'ask-btn'].forEach(btn => $(btn).setAttribute('aria-pressed', btn === id));
+  ['gear', 'dict-btn', 'overview-btn', 'brief-btn', 'ask-btn', 'history-btn'].forEach(btn => $(btn).setAttribute('aria-pressed', btn === id));
 }
 const taskIdentity = (key, text) => key ? ` data-task-key="${esc(key)}"` : ` data-task-text="${esc(text)}"`;
 function wireTasks(container, rel, saved) {
@@ -680,7 +680,7 @@ function blank(title, text, extra = '') {
 }
 
 /* ---------- поделиться ---------- */
-let shareRel = null;
+let shareRel = null, shareTalk = true;            // сняли «Весь разговор» — до закрытия окна так и останется
 const chosen = () => [...$('parts').querySelectorAll('input:checked')].map(i => i.value);
 const shareDo = (action) => api('transcript/share', { rel: shareRel, parts: chosen(), action, hide: !!$('share-hide')?.checked });
 let previewing = 0;
@@ -708,8 +708,8 @@ const shared = (msg) => { if (msg) toast(msg); $('share').close(); };
 function openShare(rel, have) {
   shareRel = rel;
   $('parts').innerHTML = [...have, 'Разговор'].map(p => `<label><input type="checkbox" value="${esc(p)}"
-    ${p !== 'Разговор' || !have.length ? 'checked' : ''}>${p === 'Разговор' ? 'Весь разговор' : esc(p)}</label>`).join('');
-  $('parts').onchange = preview; $('share-warn').innerHTML = ''; $('share-text').value = '';
+    ${p !== 'Разговор' || !have.length || shareTalk ? 'checked' : ''}>${p === 'Разговор' ? 'Весь разговор' : esc(p)}</label>`).join('');
+  $('parts').onchange = () => { if (have.length) shareTalk = chosen().includes('Разговор'); preview(); }; $('share-warn').innerHTML = ''; $('share-text').value = '';
   preview(); $('share').showModal();
 }
 $('share-x').onclick = () => $('share').close();
@@ -771,7 +771,7 @@ function quotaHtml(data) {
       ${parts || `<p class="d">${groq ? 'Пока нет данных. Лимиты появятся после ответа модели с данными об остатке.' :
         'Лимиты общие для проекта. Данных об остатке нет.'}</p>`}</section>`;
   });
-  return '<h2>Остаток лимитов API</h2><p class="d">По последним ответам в этом сеансе. Лимит может быть общим для нескольких ключей.</p>' + groups.join('');
+  return '<p class="d">По последним ответам в этом сеансе. Лимит может быть общим для нескольких ключей.</p>' + groups.join('');
 }
 let nextQuotaUpdate = 0;
 async function refreshQuotas() {
@@ -864,6 +864,65 @@ async function openOverview() {
   content.querySelectorAll('[data-meeting]').forEach(b => b.onclick = () => openEntry(b.dataset.meeting, { task: +b.dataset.index }));
   if ($('recovery-open')) $('recovery-open').onclick = () => api('recovery/open').catch(fail);
 }
+/* ---------- история: живой перевод и диктовки ---------- */
+let pastTab = 'live';
+const PAST_TABS = [['live', 'Живой перевод'], ['said', 'Диктовки']];
+const copyIt = (text) => navigator.clipboard.writeText(text).then(() => toast('Скопировано'), fail);
+const mmss = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+const pastOff = (key, what) => `<div class="maybe"><span class="d">${what} сейчас не сохраняется.</span><button class="btn" data-past-on="${key}">Сохранять</button></div>`;
+function pastPage(title, inner) {
+  stopPlayback(); selected = null; renderEntries(); setPressedView('history-btn');
+  document.body.classList.add('reading'); $('sheet').onscroll = null;
+  $('sheet').innerHTML = `<div class="wrap set past"><button class="btn back" id="back">К списку</button>${title}${inner}</div>`;
+  $('sheet').scrollTop = 0; $('back').onclick = home;
+}
+async function openPast() {
+  const mine = ++ask, live = pastTab === 'live';
+  let d;
+  try { d = await api(live ? 'live/history' : 'dictation/history', null, 'GET'); } catch (e) { return fail(e); }
+  if (mine !== ask) return;
+  const items = d.items;
+  pastPage('<h1>История</h1>', tabs('Что показать', PAST_TABS, pastTab) + (live
+    ? `${d.on ? '' : pastOff('live_history', 'Живой перевод')}
+      <p class="d">${items.length ? 'Здесь то, что говорили собеседники. Полный разговор с вашими словами появляется в списке встреч, если его записывали.' : 'Пока пусто. Включите «Живой перевод», и текст сам появится здесь. Переводы до версии 1.13 не сохранялись.'}</p>
+      <ul class="past-list">${items.map(x => `<li><button data-past="${esc(x.id)}"><b>${esc(dayText(x.date))}, ${esc(x.date.slice(11))}</b>
+        <span>${esc(x.preview)}</span><small>Реплик: ${x.count}, ${Math.max(1, Math.round(x.seconds / 60))} мин</small></button></li>`).join('')}</ul>`
+    : `${d.on ? '' : pastOff('dictation_history', 'История диктовок')}
+      ${items.length ? '<input class="field" id="said-find" type="search" placeholder="Найти в диктовках" aria-label="Найти в диктовках">' : '<p class="d">Пока пусто. Продиктованный текст появится здесь, даже если он не вставился в поле.</p>'}
+      <ul class="said">${items.map((x, i) => `<li data-row="${i}"><time>${esc(dayText(x.at))}, ${esc(x.at.slice(11))}${x.inserted ? '' : '<b>Не вставлено</b>'}</time><span>${esc(x.text)}</span>
+        <span class="do"><button class="btn small" data-said="${i}">Скопировать</button><button class="nav square" data-drop="${i}" title="Удалить" aria-label="Удалить диктовку">${icon('close')}</button></span></li>`).join('')}</ul>
+      <p class="d" id="said-none" hidden>Ничего не найдено.</p>
+      ${items.length ? '<button class="btn" id="said-clear">Удалить все диктовки</button>' : ''}`));
+  const sheet = $('sheet');
+  sheet.querySelectorAll('.tabs [data-tab]').forEach(b => b.onclick = () => { pastTab = b.dataset.tab; openPast(); });
+  sheet.querySelectorAll('[data-past-on]').forEach(b => b.onclick = () => api('settings', { [b.dataset.pastOn]: true }).then(openPast, fail));
+  sheet.querySelectorAll('[data-past]').forEach(b => b.onclick = () => openPastLive(b.dataset.past));
+  sheet.querySelectorAll('[data-said]').forEach(b => b.onclick = () => copyIt(items[+b.dataset.said].text));
+  sheet.querySelectorAll('[data-drop]').forEach(b => b.onclick = async () => {
+    try { await api('dictation/history/delete', { id: items[+b.dataset.drop].id }); b.closest('li').remove(); toast('Удалено'); } catch (e) { fail(e); }
+  });
+  if ($('said-find')) $('said-find').oninput = () => {
+    const q = $('said-find').value.trim().toLowerCase(); let shown = 0;
+    sheet.querySelectorAll('[data-row]').forEach(li => { li.hidden = !items[+li.dataset.row].text.toLowerCase().includes(q); shown += !li.hidden; });
+    $('said-none').hidden = shown > 0;
+  };
+  if ($('said-clear')) $('said-clear').onclick = () => armed($('said-clear'), 'Точно удалить все?', () => api('dictation/history/clear').then(openPast, fail));
+}
+async function openPastLive(id) {
+  const mine = ++ask;
+  let d;
+  try { d = await api('live/history/' + encodeURIComponent(id), null, 'GET'); } catch (e) { return fail(e); }
+  if (mine !== ask) return;
+  const act = (name) => api(`live/history/${encodeURIComponent(id)}/${name}`);
+  pastPage(`<button class="btn" id="past-back">Вся история</button><h1>Живой перевод</h1><p class="meta">${esc(dayText(d.date))}, ${esc(d.date.slice(11))}</p>`,
+    `<div class="acts"><button class="btn main" id="past-copy">Скопировать текст</button><button class="btn" id="past-word">Файл Word</button><button class="btn" id="past-del">Удалить</button></div>
+    <ol class="past-lines">${d.lines.map(x => `<li><time>${mmss(x.at)}</time><p>${x.ru ? esc(x.ru) : '<i>Не переведено</i>'}</p><p lang="en">${esc(x.text)}</p></li>`).join('')}</ol>`);
+  $('past-back').onclick = openPast;
+  $('past-copy').onclick = () => act('text').then(r => copyIt(r.text), fail);
+  $('past-word').onclick = () => act('word').then(() => toast('Файл Word скопирован. Вставьте его в чат или письмо: Ctrl+V'), fail);
+  $('past-del').onclick = () => armed($('past-del'), 'Точно удалить?', () => act('delete').then(openPast, fail));
+}
+$('history-btn').onclick = () => $('history-btn').getAttribute('aria-pressed') === 'true' ? home() : openPast();
 $('overview-btn').onclick = () => $('overview-btn').getAttribute('aria-pressed') === 'true' ? home() : openOverview();
 
 async function showFigures(rel, mine) {
@@ -1020,34 +1079,65 @@ $('live-btn').onclick = async () => {
 
 /* ---------- настройки ---------- */
 const KEYS = [
-  ['deepgram_api_key', 'Deepgram', 'Лучше всех разбирает речь и собеседников. На старте дают $200, дальше около $0.26 за час записи.', 'https://console.deepgram.com'],
-  ['groq_api_key', 'Groq', 'Бесплатно. Это ИИ: модель gpt-oss-120b пишет итоги, названия и приводит текст в порядок. Она же подстраховывает распознавание. Отдельный ключ для ИИ не нужен.', 'https://console.groq.com/keys'],
+  ['groq_api_key', 'Groq', 'Бесплатно. Диктовка, итоги и названия встреч, запасная расшифровка.', 'https://console.groq.com/keys'],
+  ['deepgram_api_key', 'Deepgram', 'Расшифровка с разделением собеседников и живой перевод. На старте дают $200, дальше около $0.26 за час записи.', 'https://console.deepgram.com'],
   ['hf_token', 'Hugging Face', 'Необязательно. Делит голоса прямо на компьютере, когда Deepgram недоступен.', 'https://huggingface.co/settings/tokens'],
 ];
-// вкладка → что в ней; длинное пояснение после || спрятано под «Подробнее»
-const SET_TABS = [['record', 'Запись'], ['text', 'Расшифровка'], ['dictation', 'Диктовка'], ['translate', 'Перевод'], ['cloud', 'Подключения'], ['app', 'Программа']];
-let setTab = 'record';
-const settingsAt = (tab) => { setTab = tab; setPressedView(); openSettings(); };
+// раздел: [id, название, подпись, цвет, значок]. Сначала доступы, потом функции по названиям
+const SET_TABS = [
+  ['access', 'Доступы', 'Ключи, связь и модели. Настройте один раз, остальное заработает само.', '--l2', 'key'],
+  ['record', 'Запись созвонов', 'Когда начинать, когда останавливать и куда складывать.', '--l1', 'mic'],
+  ['text', 'Расшифровка и итоги', 'Как разговор превращается в текст, решения и задачи.', '--l3', 'file'],
+  ['dictation', 'Диктовка', 'Говорите, а текст печатается в любой программе.', '--l0', 'keys'],
+  ['translate', 'Живой перевод', 'Английский созвон сразу по-русски.', '--l4', 'lang'],
+  ['app', 'Программа', 'Запуск, знакомство и версия.', '--l6', 'gear'],
+];
+// короткие имена мест, на которые ссылаются проверка и подсказки: [раздел, блок]
+const SPOTS = { keys: ['access', 'acc-keys'], cloud: ['access', 'acc-keys'], net: ['access', 'acc-net'], local: ['access', 'acc-local'], privacy: ['access', 'acc-privacy'] };
+let setTab = 'access';
+try { const was = localStorage.getItem('itogo-settings'); if (SET_TABS.some(t => t[0] === was)) setTab = was; } catch (e) { /* хранилище закрыто */ }
+function showTab(id) {
+  setTab = id;
+  try { localStorage.setItem('itogo-settings', id); } catch (e) { /* хранилище закрыто */ }
+  $('sheet').querySelectorAll('.set-nav [data-tab]').forEach(x => x.dataset.tab === id ? x.setAttribute('aria-current', 'page') : x.removeAttribute('aria-current'));
+  $('sheet').querySelectorAll('[data-pane]').forEach(p => p.hidden = p.dataset.pane !== id);
+  $('sheet').scrollTop = 0;
+}
+function goSpot(name) {
+  const [tab, card] = SPOTS[name] || [name], el = card && $(card);
+  showTab(tab);
+  if (!el) return;
+  el.scrollIntoView({ block: 'start', behavior: calm.matches ? 'instant' : 'smooth' });
+  el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+  (el.querySelector('input:not([type=checkbox]), button') || el).focus({ preventScroll: true });
+}
+const settingsAt = (tab) => { setTab = tab; $('sheet').scrollTop = 0; setPressedView(); openSettings(); };
+// настройка: [имя, вид, название, пояснение || подробности, варианты]; блок: [название, null, раздел]; #… — свой блок
 const OPTS = [
-  ['Созвоны', null, 'record'],
+  ['Когда начинать', null, 'record'],
   ['detect_meetings', 'switch', 'Предлагать запись, когда идёт созвон', 'Zoom, Teams, Телемост, Битрикс24, Telegram и другие.'],
-  ['auto_record_calls', 'switch', 'Записывать созвон сам, без вопроса', 'Когда идёт созвон и звучат и ваш микрофон, и собеседники. «Остановить» посреди созвона — больше его не пишет.'],
-  ['toolbar_mode', 'select', 'Панелька в углу экрана', 'Нажмите на кружок, чтобы раскрыть, потяните, чтобы передвинуть. Наведите мышь, чтобы убрать совсем.', [['always', 'Всегда'], ['auto', 'Во время созвона и записи']]],
-  ['toolbar_fold', 'select', 'Сворачивать панельку в кружок', 'Отсчёт идёт, когда мышь ушла. Новый созвон или готовый итог, которых вы не заметили, ждут 12 секунд.', [['fast', 'Через 3 секунды'], ['slow', 'Через 12 секунд'], ['never', 'Только стрелкой']]],
-  ['Тишина', null, 'record'],
+  ['auto_record_calls', 'switch', 'Записывать созвон сам, без вопроса', 'Когда звучат и ваш микрофон, и собеседники.||«Остановить» посреди созвона — больше его не пишет.'],
+  ['Когда останавливать', null, 'record'],
   ['silence_ask_min', 'number', 'Спросить «остановить?», минут тишины', '0 — не спрашивать.'],
   ['manual_silence_stop_min', 'number', 'Остановить забытую запись, минут тишины', 'Запись сохранится и уйдёт в расшифровку.'],
+  ['Кружок на экране', null, 'record'],
+  ['toolbar_mode', 'select', 'Показывать кружок', 'Нажмите, чтобы раскрыть, потяните, чтобы передвинуть.', [['always', 'Всегда'], ['auto', 'Во время созвона и записи']]],
+  ['toolbar_fold', 'select', 'Сворачивать панельку в кружок', 'Отсчёт идёт, когда мышь ушла.||Новый созвон или готовый итог, которых вы не заметили, ждут 12 секунд.', [['fast', 'Через 3 секунды'], ['slow', 'Через 12 секунд'], ['never', 'Только стрелкой']]],
+  ['#folder'],
+  ['Дополнительно', null, 'record'],
   ['auto_record', 'switch', 'Записывать любую речь', 'Не советуем: включается почти от любого звука.'],
-  ['Распознавание', null, 'text'],
-  ['diarization_engine', 'select', 'Главный распознаватель', 'Если он недоступен, работает следующий.', [['deepgram', 'Deepgram, затем Groq'], ['pyannote', 'Groq (бесплатно)']]],
+  ['Распознавание речи', null, 'text'],
   ['language', 'select', 'Язык созвонов', 'Английский и русский вместе: язык определяется сам.||Если на созвоне включён живой перевод, это происходит и без настройки.', [['ru', 'Русский'], ['multi', 'Русский и английский']]],
-  ['voice_names', 'switch', 'Узнавать собеседников по голосу', 'Голоса сравниваются на этом компьютере и никуда не отправляются.'],
+  ['diarization_engine', 'select', 'Чем распознавать', 'Если первый недоступен, работает следующий.', [['deepgram', 'Deepgram, затем Groq'], ['pyannote', 'Groq (бесплатно)']]],
+  ['offline_fallback', 'switch', 'Нет интернета — расшифровывать здесь', 'Быстрее, но грубее.||Если выключить, запись дождётся связи: текст будет точнее и с собеседниками по отдельности.'],
   ['Текст и итоги', null, 'text'],
   ['ai_enabled', 'switch', 'Приводить текст в порядок', 'Без «ну», «вот» и повторов. Исходный текст сохраняется.'],
   ['ai_summary', 'switch', 'Писать итоги и название', 'Кратко, решения и задачи. Работает вместе с предыдущим пунктом.'],
-  ['Что уходит наружу', null, 'text'],
-  ['privacy_mode', 'switch', 'Ничего не отправлять в интернет', 'Расшифровка только на этом компьютере: медленнее и хуже, без итогов.'],
-  ['share_words', 'terms', 'Предупреждать о словах', 'По одному на строку: названия поставщиков, внутренние проекты. О закупке, марже, конфиденциальности и паролях «Поделиться» предупреждает и так.'],
+  ['Собеседники', null, 'text'],
+  ['voice_names', 'switch', 'Узнавать собеседников по голосу', 'Голоса сравниваются на этом компьютере и никуда не отправляются.'],
+  ['#voices'],
+  ['Когда делитесь встречей', null, 'text'],
+  ['share_words', 'terms', 'Предупреждать о словах', 'По одному на строку: названия поставщиков, внутренние проекты.||О закупке, марже, конфиденциальности и паролях «Поделиться» предупреждает и так.'],
   ['Как диктовать', null, 'dictation'],
   ['dictation_hotkey', 'hotkey', 'Клавиша диктовки', 'Держите, пока говорите, или нажмите коротко, чтобы начать и закончить.||Нажмите кнопку справа, затем своё сочетание, например Ctrl+Win. Ctrl+Alt+F10 — отменить диктовку.'],
   ['dictation_auto_insert', 'switch', 'Вводить в активное поле', 'До двух минут. Оставайтесь в том же поле.||Если выключено, скопируйте текст из меню Itogo в трее в течение пяти минут.'],
@@ -1055,15 +1145,43 @@ const OPTS = [
   ['dictation_format', 'switch', 'Понимать абзацы, списки и оговорки', '«Новый абзац», «новая строка», «Первое… Второе…», «в среду, нет, в четверг».||Работает на этом компьютере. Переносы строк вводятся в Блокнот, Word, Outlook, Obsidian, Telegram, WhatsApp, Slack, Teams и Discord, а в браузере — в многострочные поля вроде письма. В остальных местах текст идёт одной строкой. В терминалах не действует.'],
   ['dictation_cleanup', 'switch', 'Редактировать диктовку через ИИ', 'Пунктуация и оговорки.||При включённой ИИ-обработке текст передаётся Groq. Приватный режим отключает облако.'],
   ['dictation_phrases', 'terms', 'Быстрые фразы', 'По одной на строку: моя подпись = С уважением,\\nАнна. Скажите только «моя подпись», и введётся весь текст.||\\n означает новую строку. Текст фразы в облако не уходит.'],
-  ['dictation_history', 'switch', 'Помнить последние диктовки', 'Двадцать последних, только в памяти до выхода из программы. Ctrl+Alt+F10 их стирает.'],
-  ['Другие команды', null, 'dictation'],
-  ['dictation_edit_hotkey', 'hotkey', 'Правка выделенного голосом', 'Выделите текст, держите клавишу и скажите, что сделать: «короче», «вежливее», «переведи на английский». Выделенное и команда уходят в Groq, один запрос на правку.||Отменить правку — Ctrl+Z. Работает не во всех программах.'],
-  ['dictation_english_hotkey', 'hotkey', 'Диктовка сразу на английском', 'Говорите по-русски, в поле введётся английский текст. Перевод идёт через Groq.||Если числа не сошлись, текст не вставляется, его можно скопировать из меню. Delete выключает.'],
-  ['Живой перевод с английского', null, 'translate'],
+  ['Другие команды голосом', null, 'dictation'],
+  ['dictation_edit_hotkey', 'hotkey', 'Правка выделенного', 'Выделите текст, держите клавишу и скажите: «короче», «вежливее», «переведи на английский».||Выделенное и команда уходят в Groq, один запрос на правку. Отменить правку — Ctrl+Z. Работает не во всех программах. Delete выключает.'],
+  ['dictation_english_hotkey', 'hotkey', 'Диктовка сразу на английском', 'Говорите по-русски, в поле введётся английский текст.||Перевод идёт через Groq. Если числа не сошлись, текст не вставляется, его можно скопировать из меню. Delete выключает.'],
+  ['История диктовок', null, 'dictation'],
+  ['dictation_history', 'switch', 'Хранить историю', 'Двести последних, только на этом компьютере. Смотрите в разделе «История».||Сказанное в приватном режиме не хранится.'],
+  ['Кто переводит', null, 'translate'],
+  ['#mt'],
+  ['Термины', null, 'translate'],
   ['live_terms', 'terms', 'Свои переводы сокращений', 'По одному на строку: ESP = УЭЦН. Меняются сокращения и марки, которые остались в переводе латиницей.'],
+  ['История перевода', null, 'translate'],
+  ['live_history', 'switch', 'Хранить историю', 'Только текст, на этом компьютере. Смотрите в разделе «История».||Действует со следующего включения перевода.'],
   ['Запуск', null, 'app'],
   ['autostart', 'switch', 'Запускать вместе с Windows', 'Значок сразу появится в трее.'],
 ];
+/* Что нужно функции и всё ли есть: [состояние ok|warn|bad, текст, куда вести, кнопка]. Ключ «подключён», а работает ли он, знает «Проверить всё». */
+function readiness(s, tools) {
+  const groq = s.keys.groq_api_key.set, dg = s.keys.deepgram_api_key.set, priv = s.privacy_mode, here = s.can_transcribe;
+  const main = dg && s.diarization_engine === 'deepgram', sums = s.ai_enabled && s.ai_summary;     // Deepgram распознаёт, только если выбран
+  const mt = (tools?.tools || []).some(t => t.id === 'mt' && t.installed);
+  const model = ['bad', 'Облако отключено, нужна модель на этом компьютере.', 'local', 'Скачать модель'];
+  const text = priv ? (here ? ['ok', 'Расшифровка идёт на этом компьютере. Итоги без облака не пишутся.'] : model)
+    : !groq && !main ? (here ? ['warn', 'Расшифровка идёт на этом компьютере. С ключами будет точнее и с итогами.', 'keys', 'Добавить ключ'] : dg ? ['bad', 'Распознавать выбран Groq, а его ключа нет.', 'keys', 'Подключить Groq'] : ['bad', 'Нужен ключ Groq или Deepgram.', 'keys', 'Добавить ключ'])
+    : !groq ? !sums ? ['ok', 'Deepgram подключён. Итоги выключены ниже.'] : ['warn', 'Расшифровка работает. Для итогов и названий нужен Groq.', 'keys', 'Подключить Groq']
+    : !dg ? ['warn', `Расшифровка через Groq${sums ? ', итоги тоже' : '. Итоги выключены ниже'}. Делить собеседников умеет Deepgram.`, 'keys', 'Подключить Deepgram']
+    : ['ok', (main ? 'Deepgram и Groq подключены.' : 'Распознаёт Groq, собеседники не делятся: так выбрано ниже.') + (sums ? '' : ' Итоги выключены.')];
+  const dictation = priv ? (here ? ['ok', 'Речь распознаётся на этом компьютере.'] : model)
+    : groq ? ['ok', 'Groq подключён.']
+    : main ? ['warn', 'Речь распознаёт Deepgram. Правка голосом и английский работают через Groq.', 'keys', 'Подключить Groq']
+    : here ? ['warn', 'Речь распознаётся на этом компьютере. Команды голосом работают через Groq.', 'keys', 'Подключить Groq']
+    : ['bad', 'Нужен бесплатный ключ Groq.', 'keys', 'Подключить Groq'];
+  const translate = priv ? ['bad', 'Перевод слушает созвон через облако, а оно отключено.', 'privacy', 'Открыть']
+    : !dg ? ['bad', 'Нужен ключ Deepgram: он слышит английскую речь.', 'keys', 'Подключить Deepgram']
+    : mt ? ['ok', 'Deepgram подключён, модель перевода установлена.']
+    : groq ? ['warn', 'Работает через Groq, лимита хватает минут на 20 в сутки. Своя модель переводит без лимита.', 'local', 'Скачать модель']
+    : ['bad', 'Нужна модель перевода или ключ Groq.', 'local', 'Скачать модель'];
+  return { record: ['ok', 'Ключи не нужны: запись идёт на этом компьютере.'], text, dictation, translate };
+}
 const keyHtml = (keys, list) => list.map(([k, name, d, url]) => `<div class="key">
   <div class="top"><b>${name}</b>${keys[k].set ? `<span class="ok">Подключён${keys[k].tail ? ', ключ …' + esc(keys[k].tail) : ''}</span>` : '<span>Не подключён</span>'}</div>
   <div class="d">${d} <a href="${url}" target="_blank" rel="noopener">Получить ключ</a></div>
@@ -1074,41 +1192,83 @@ function wireKeys(after) {
   document.querySelectorAll('form[data-key]').forEach(f => {
     const err = f.nextElementSibling, b = f.querySelector('.btn');
     const send = async (value) => {
-      err.hidden = true; b.disabled = true; b.textContent = 'Проверяю…';
+      err.hidden = true; b.disabled = true; b.textContent = 'Проверяю…'; f.dataset.sent = 1;      // отправленный ключ в новую форму не переносим
       try {
         const r = await api('keys', { name: f.dataset.key, value });
         toast(!value ? 'Ключ удалён' : r.checked ? 'Ключ работает' : 'Ключ сохранён, но проверить его не удалось: нет связи');
-        after();
-      } catch (e) { err.textContent = e.message; err.hidden = false; b.disabled = false; b.textContent = 'Сохранить'; }
+        f.querySelector('input').value = ''; after();
+      } catch (e) { err.textContent = e.message; err.hidden = false; b.disabled = false; b.textContent = 'Сохранить'; delete f.dataset.sent; }
     };
     f.onsubmit = (e) => { e.preventDefault(); const v = f.querySelector('input').value.trim(); if (v) send(v); };
     const forget = f.querySelector('[data-forget]');
     if (forget) forget.onclick = () => armed(forget, 'Точно?', () => send(''));
   });
 }
-async function drawTranslator(mine) {
-  let m;
-  try { m = await api('translator', null, 'GET'); } catch (e) { return; }
-  const box = $('mt');
+const gb = (n) => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1).replace('.', ',') + ' ГБ' : Math.round(n / 2 ** 20) + ' МБ';
+/* инструменты, которые работают без облака: что дают, сколько весят, скачать или удалить */
+function toolHtml(t) {
+  const busy = t.state === 'loading';
+  const note = busy ? (t.found ? `Проверяю файлы: ${t.percent} %` : `Скачиваю: ${t.percent} %. Окно можно закрыть, загрузка продолжится.`) : t.error ? esc(t.error)
+    : t.installed ? `Занимает ${gb(t.size)}.`
+    : t.found ? 'Модель уже есть на этом компьютере, скачивать не нужно.'
+    : `Скачать ${gb(t.size)} с ${esc(t.source)}. В работе займёт около ${String(t.ram).replace('.', ',')} ГБ памяти.${t.tight ? ' Для этого компьютера тяжеловато, лучше модель поменьше.' : ''}`;
+  return `<div class="tool" data-tool="${t.id}"><div class="top"><b>${esc(t.title)}</b>${t.installed ? '<span class="ok">Установлено</span>' : ''}</div>
+    <div class="d">${esc(t.about)}</div>
+    <div class="d note${t.error ? ' err' : ''}" role="status">${note}</div>${busy ? `<progress max="100" value="${t.percent}" aria-label="Загрузка"></progress>` : ''}
+    ${busy ? (t.id === 'mt' ? '' : '<button class="btn" data-do="cancel">Отменить</button>')
+      : t.installed ? '<button class="btn" data-do="remove">Удалить</button>'
+      : `<button class="btn" data-do="get">${t.found ? 'Подключить' : t.error ? 'Повторить' : 'Скачать'}</button>`}</div>`;
+}
+async function drawTools(mine, was = '') {
+  let r;
+  try { r = await api('tools', null, 'GET'); } catch (e) { return; }
+  const box = $('tools');
   if (!box || mine !== ask) return;
-  box.innerHTML = `<span>Перевод на этом компьютере</span><span class="d${m.error ? ' err' : ''}">${m.installed ? 'Модель установлена. Перевод сразу по ходу речи, без интернета и лимитов.'
-    : m.state === 'loading' ? `Скачиваю модель: ${m.percent} %` : esc(m.error) || `Без модели перевод идёт через Groq, и бесплатного лимита хватает примерно на 20 минут в сутки. Файл ${m.megabytes} МБ с argos-net.com.`}</span>
-    ${m.installed || m.state === 'loading' ? '' : '<button class="btn" id="mt-get">Скачать</button>'}`;
-  if ($('mt-get')) $('mt-get').onclick = async () => { try { await api('translator/download'); } catch (e) { fail(e); } drawTranslator(mine); };
-  if (m.state === 'loading') setTimeout(() => drawTranslator(mine), 1000);
+  const group = (title, list) => `<section class="sub"><h3>${title}</h3><details><summary>Что это даёт</summary><ul class="gives">${list[0].gives.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+    <p class="d">${esc(list[0].limits)}</p></details>${list.map(toolHtml).join('')}</section>`;
+  const mt = r.tools.filter(t => t.id === 'mt'), voice = r.tools.filter(t => t.id === 'voice'), speech = r.tools.filter(t => !['mt', 'voice'].includes(t.id)), have = speech.filter(t => t.installed);
+  const now = JSON.stringify(r.tools.map(t => [t.id, t.installed, t.state, t.percent, t.error]));
+  if (now !== was) {                                  // без перемен не перерисовываем: фокус остаётся на кнопке
+    const opened = [...box.querySelectorAll('details')].map(d => d.open);
+    box.innerHTML = `<p class="d">Нужное скачивается один раз и дальше работает на вашем компьютере. Свободно на диске ${esc(r.disk)} ${gb(r.free)}.</p>
+      ${group('Распознавание речи', speech)}
+      ${have.length > 1 ? `<label class="opt"><span>Какой моделью распознавать</span><select id="tool-model">${have.map(t => `<option value="${t.id}" ${t.id === r.active ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}</select></label>` : ''}
+      ${group('Знакомые голоса', voice)}
+      ${group('Перевод', mt)}`;
+    box.querySelectorAll('details').forEach((d, i) => { d.open = !!opened[i]; });
+    $('mt').innerHTML = `<span>Перевод на этом компьютере</span><span class="d">${mt[0].installed ? 'Модель установлена. Перевод сразу по ходу речи, без лимитов.'
+      : mt[0].state === 'loading' ? `Скачиваю модель: ${mt[0].percent} %` : 'Без модели перевод идёт через Groq, и бесплатного лимита хватает примерно на 20 минут в сутки.'}</span>
+      <button class="btn">${mt[0].installed ? 'Открыть' : 'Скачать'}</button>`;
+    $('mt').querySelector('button').onclick = () => goSpot('local');
+    if ($('tool-model')) $('tool-model').onchange = (e) => api('settings', { offline_model: e.target.value }).then(() => toast('Сохранено'), fail);
+    box.querySelectorAll('[data-do]').forEach(b => b.onclick = () => {
+      const id = b.closest('[data-tool]').dataset.tool;
+      const go = async () => {
+        b.disabled = true;
+        try { await api('tools/' + b.dataset.do, { id }); if (b.dataset.do === 'remove') return openSettings(); } catch (e) { fail(e); b.disabled = false; }
+        if (mine === ask) drawTools(mine);
+      };
+      b.dataset.do === 'remove' ? armed(b, 'Точно?', go) : go();
+    });
+  }
+  const loading = (x) => x.some(t => t.state === 'loading');
+  if (loading(r.tools)) return setTimeout(() => mine === ask && drawTools(mine, now), 1000);
+  if (was.includes('"loading"') && mine === ask) openSettings();      // скачалось: открылись новые настройки
+}
+async function selfCheck() {
+  const b = $('check-go'), out = $('check'), mine = ask;
+  b.disabled = true; out.innerHTML = '<p class="d">Проверяю звук, ключи и модели. Это займёт до минуты.</p>';
+  try {
+    const { rows } = await api('selfcheck');
+    if (mine !== ask) return;
+    const say = { ok: 'Работает', warn: 'Обратите внимание', bad: 'Не работает', off: 'Не используется' }, bad = rows.filter(r => r.state === 'bad').length;
+    out.innerHTML = `<p><b>${bad ? 'Есть что исправить' : 'Поломок не нашлось'}</b></p>` + rows.map(r => `<div class="opt"><span>${esc(r.name)} <span class="st ${r.state}">${say[r.state]}</span></span><span class="d">${esc(r.text)}</span>
+      ${r.tab && r.state !== 'ok' ? `<button class="btn" data-go="${r.tab}">Открыть</button>` : ''}</div>`).join('');
+    out.querySelectorAll('[data-go]').forEach(x => x.onclick = () => goSpot(x.dataset.go));
+  } catch (e) { out.innerHTML = `<p class="d err">${esc(e.message)}</p>`; }
+  b.disabled = false; b.textContent = 'Проверить ещё раз';
 }
 const KEY_NAMES = { Space: 'space', Pause: 'pause', ScrollLock: 'scrolllock', Insert: 'insert', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown', Backquote: 'backquote' };
-async function drawHistory(s, mine) {
-  if (!s.dictation_history) return;
-  let items;
-  try { ({ items } = await api('dictation/history', null, 'GET')); } catch (e) { return; }
-  const row = $('sheet').querySelector('[data-k="dictation_history"]');
-  if (!row || mine !== ask || !items.length) return;
-  row.closest('.opt').insertAdjacentHTML('afterend', `<ul class="said">${items.map((x, i) =>
-    `<li><time>${esc(x.at)}</time><span>${esc(x.text)}</span><button class="btn small" data-said="${i}">Скопировать</button></li>`).join('')}</ul>`);
-  $('sheet').querySelectorAll('[data-said]').forEach(b => b.onclick = () =>
-    navigator.clipboard.writeText(items[+b.dataset.said].text).then(() => toast('Скопировано'), fail));
-}
 function wireHotkey(b, label, name) {
   let mods = null;                                   // null — не слушаем
   const stop = (text) => { mods = null; b.textContent = text; b.classList.remove('main'); };
@@ -1135,10 +1295,17 @@ function wireHotkey(b, label, name) {
 }
 async function openSettings() {
   const mine = ++ask;
-  let s;
-  try { s = await api('settings', null, 'GET'); } catch (e) { fail(e); return; }
+  let s, have;
+  try { [s, have] = await Promise.all([api('settings', null, 'GET'), api('tools', null, 'GET').catch(() => null)]); } catch (e) { fail(e); return; }
   if (mine !== ask) return;
-  const keep = $('gear').getAttribute('aria-pressed') === 'true' ? $('sheet').scrollTop : 0;
+  // страница рисуется заново: место, раскрытое, недописанное и фокус остаются
+  const again = !!$('sheet').querySelector('.set-page'), keep = again ? $('sheet').scrollTop : 0;
+  const DRAFT = 'form[data-key]:not([data-sent]) input, #relay-code, #cloud-proxy, textarea[data-k], input[type=number][data-k]', spot = (x) => x.id ? '#' + x.id : x.dataset.k ? `[data-k="${x.dataset.k}"]` : x.dataset.hotkey ? `[data-hotkey="${x.dataset.hotkey}"]`
+    : x.dataset.tab ? `.set-nav [data-tab="${x.dataset.tab}"]` : x.form?.dataset.key ? `form[data-key="${x.form.dataset.key}"] ${x.tagName.toLowerCase()}${'forget' in x.dataset ? '[data-forget]' : ''}` : '';
+  const drafts = again ? [...$('sheet').querySelectorAll(DRAFT)].filter(x => x.value !== x.defaultValue).map(x => [spot(x), x.value]) : [];
+  const opened = again ? [...$('sheet').querySelectorAll('details[id][open]')].map(d => d.id) : [];
+  const focus = again && $('sheet').contains(document.activeElement) ? spot(document.activeElement) : '';
+  const was = document.activeElement, caret = focus && (was.tagName === 'TEXTAREA' || ['text', 'password'].includes(was.type)) ? [was.selectionStart, was.selectionEnd] : null;
   stopPlayback();
   selected = null; renderEntries();
   setPressedView('gear');
@@ -1149,38 +1316,82 @@ async function openSettings() {
     : type === 'number' ? `<input class="field" type="number" min="${k === 'silence_ask_min' ? 0 : 1}" max="240" data-k="${k}" value="${s[k]}">`
     : `<select data-k="${k}">${ch.map(([v, l]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   const about = (d) => { const [short, long] = d.split('||'); return `<span class="d">${short}${long ? `<details><summary>Подробнее</summary>${long}</details>` : ''}</span>`; };
-  const panes = Object.fromEntries(SET_TABS.map(([id]) => [id, '']));
+  const ready = readiness(s, have);
+  const card = (title, body, id = '') => `<section class="card"${id ? ` id="${id}" tabindex="-1"` : ''}><h2>${title}</h2><div class="in">${body}</div></section>`;
+  const more = (id, title, body, open) => `<details class="card" id="${id}" ${open ? 'open' : ''}><summary>${title}</summary><div class="in">${body}</div></details>`;
+  const own = {
+    '#folder': ['Где лежат записи', `<div class="opt"><span>Папка с записями</span><span class="d">${esc(s.output_dir)}</span><button class="btn" id="s-folder">Открыть</button></div>`],
+    '#voices': [null, s.can_voice || s.voices.length ? `<div class="opt"><span>Знакомые голоса</span><span class="d">${s.voices.length ? esc(s.voices.join(', ')) : 'Пока никого. Подпишите собеседника во встрече, и голос запомнится.'}</span>
+      ${s.voices.length ? '<button class="btn" id="s-forget">Забыть всех</button>' : ''}</div>` : ''],
+    '#mt': [null, '<div class="opt" id="mt"></div>'],
+  };
+  const cards = Object.fromEntries(SET_TABS.map(([id]) => [id, []]));
   let pane = '';
   for (const [k, type, t, d, ch] of OPTS) {
-    if (!type) { pane = t; panes[pane] += `<h2>${k}</h2>`; continue; }
-    if (!s.local && ['voice_names', 'privacy_mode'].includes(k)) continue;
-    panes[pane] += type === 'terms' ? `<div class="opt"><label for="s-${k}">${t}</label>${about(d)}${control(k, type, ch)}</div>` : `<label class="opt"><span>${t}</span>${about(d)}${control(k, type, ch)}</label>`;
+    if (type === null) { pane = t; cards[pane].push([k, '']); continue; }
+    if (own[k]) { own[k][0] ? cards[pane].push([...own[k]]) : cards[pane].at(-1)[1] += own[k][1]; continue; }
+    cards[pane].at(-1)[1] += type === 'terms' ? `<div class="opt wide"><label for="s-${k}">${t}</label>${about(d)}${control(k, type, ch)}</div>` : `<label class="opt"><span>${t}</span>${about(d)}${control(k, type, ch)}</label>`;
   }
-  panes.record += `<h2>Где лежат записи</h2><div class="opt"><span>Папка с записями</span><span class="d">${esc(s.output_dir)}</span><button class="btn" id="s-folder">Открыть</button></div>`;
-  if (s.local) panes.text += `<h2>Знакомые голоса</h2><div class="opt"><span>${s.voices.length ? esc(s.voices.join(', ')) : 'Пока никого'}</span><span class="d">Подпишите собеседника во встрече, и голос запомнится.</span>
-      ${s.voices.length ? '<button class="btn" id="s-forget">Забыть всех</button>' : ''}</div>`;
-  panes.cloud = `<h2>Ключи</h2>${keyHtml(s.keys, KEYS.filter(k => s.local || k[0] !== 'hf_token'))}<div id="quota-box"></div>
-    <h2>Прокси</h2><form id="cloud-form"><label class="d" for="cloud-proxy">Для Groq, Deepgram и проверки ключей. Пустое поле — системные настройки. Адрес без логина и пароля.</label>
+  const panes = Object.fromEntries(Object.entries(cards).map(([id, list]) => [id, list.map(([t, b]) => t === 'Дополнительно' ? more('more-' + id, t, b) : card(t, b)).join('')]));
+  const SAY = { ok: 'Готово', warn: 'Работает не всё', bad: 'Нужно настроить' };
+  panes.access = card('Что уже работает', SET_TABS.filter(t => ready[t[0]]).map(([id, name, , tone, icon]) => { const [st, text, to, act] = ready[id];
+      return `<div class="opt fn" style="--tone:var(${tone})"><i class="tile"><svg class="i"><use href="#i-${icon}"/></svg></i><span>${name} <span class="st ${st}">${SAY[st]}</span></span><span class="d">${text}</span>${to ? `<button class="btn" type="button" data-spot="${to}">${act}</button>` : ''}</div>`; }).join('')
+      + '<div class="opt"><span>Проверить всё</span><span class="d">Звук, ключи, лимит и модели. В облако уходит только проверка ключей.</span><button class="btn" id="check-go">Проверить</button></div><div id="check" aria-live="polite"></div>')
+    + card('Ключи', keyHtml(s.keys, KEYS.filter(k => s.local || k[0] !== 'hf_token')), 'acc-keys')
+    + card('Если сервисы не открываются', `<div class="opt"><span>Открываются ли Groq и Deepgram из вашей сети</span><span class="d" id="reach" role="status">Ключи для проверки не нужны.</span><button class="btn" id="reach-go">Проверить</button></div>
+    <label class="opt"><span>Использовать системный прокси</span><span class="d">Включите, если сеть их закрывает: запросы пойдут через сервер Itogo. Ключи и разговоры серверу не видны.</span>${control('use_relay', 'switch')}</label>
+    <form id="relay-form" class="line" ${s.use_relay || !s.relay_code ? 'hidden' : ''}><input class="field" id="relay-code" type="password" autocomplete="off" spellcheck="false" aria-label="Код доступа к системному прокси" placeholder="${s.relay_code ? 'Код сохранён. Вставьте новый, чтобы заменить' : 'Код доступа, начинается с itogo-'}"><button class="btn" type="submit">Сохранить</button></form>
+    <details class="own-proxy" id="own-proxy" ${s.cloud_proxy ? 'open' : ''}><summary>Указать прокси вручную</summary><form id="cloud-form"><label class="d" for="cloud-proxy">Если адрес дал ваш администратор. Обычно поле остаётся пустым: программа сама берёт настройки сети из Windows. Адрес без логина и пароля.</label>
       <div class="line"><input class="field" id="cloud-proxy" autocomplete="off" placeholder="http://proxy.local:18080" value="${esc(s.cloud_proxy || '')}">
-      <button class="btn" type="submit">Сохранить</button></div></form>`;
-  panes.app += `<div class="opt"><span>Что умеет программа</span><span class="d">Короткий показ главных функций.</span><button class="btn" id="s-tour">Посмотреть</button></div>
-    <h2>О приложении</h2><div class="about">${MARK}<div><b>Itogo</b> · Версия ${esc(s.version)}
-      <div class="d">Запись встреч и голосовой ввод для Windows</div>
-      <div class="d">Диктовка · ${esc(s.hotkey_label)} &nbsp; Отмена · Ctrl+Alt+F10</div></div></div>`;
-  $('sheet').innerHTML = `<div class="wrap set"><button class="btn back" id="back">К списку</button><h1>Настройки</h1>
-    ${tabs('Раздел настроек', SET_TABS, setTab)}
-    ${SET_TABS.map(([id]) => `<div data-pane="${id}" ${id === setTab ? '' : 'hidden'}>${panes[id]}</div>`).join('')}</div>`;
+      <button class="btn" type="submit">Сохранить</button></div></form></details>`, 'acc-net')
+    + card('Работа без облака', '<div id="tools"></div>', 'acc-local')
+    + card('Приватность', `<label class="opt"><span>Ничего не отправлять в интернет</span><span class="d">Расшифровка только на этом компьютере: медленнее и хуже, без итогов. Живой перевод остановится.</span>${control('privacy_mode', 'switch')}</label>`, 'acc-privacy')
+    + card('Остаток лимитов', '<div id="quota-box"></div>');
+  panes.app += card('Знакомство', '<div class="opt"><span>Что умеет программа</span><span class="d">Короткий показ главных функций.</span><button class="btn" id="s-tour">Посмотреть</button></div>')
+    + card('О программе', `<div class="about">${MARK}<div><b>Itogo</b> · Версия ${esc(s.version)}
+      <div class="d">Запись встреч и голосовой ввод для Windows</div></div></div>`);
+  const missing = KEYS.slice(0, 2).filter(k => !s.keys[k[0]].set).map(k => k[1]);
+  const nav = ([id, name, , tone, icon]) => { const bad = id === 'access' ? !s.privacy_mode && missing.length === 2 && !s.can_transcribe : ready[id]?.[0] === 'bad';
+    return `<button type="button" data-tab="${id}" style="--tone:var(${tone})"><i class="tile"><svg class="i"><use href="#i-${icon}"/></svg></i><span>${name}${bad ? '<small>Нужно настроить</small>' : ''}</span></button>`; };
+  const head = ([id, name, sub, tone, icon]) => { const r = ready[id];
+    return `<header class="pane-head"><i class="tile"><svg class="i"><use href="#i-${icon}"/></svg></i><div><h1>${name}</h1><p>${sub}</p></div>
+      ${r ? `<div class="need ${r[0]}"><span><b>${SAY[r[0]]}.</b> ${r[1]}</span>${r[2] ? `<button class="btn" type="button" data-spot="${r[2]}">${r[3]}</button>` : ''}</div>` : ''}</header>`; };
+  $('sheet').innerHTML = `<div class="wrap set set-page"><button class="btn back" id="back">К списку</button>
+    <nav class="set-nav" aria-label="Разделы настроек">${nav(SET_TABS[0])}<b>Функции</b>${SET_TABS.slice(1, 5).map(nav).join('')}<hr>${nav(SET_TABS[5])}</nav>
+    <div class="set-body">${SET_TABS.map(t => `<div data-pane="${t[0]}" style="--tone:var(${t[3]})">${head(t)}${panes[t[0]]}</div>`).join('')}</div></div>`;
+  showTab(setTab);
+  for (const id of opened) if ($(id)) $(id).open = true;
+  for (const [where, value] of drafts) { const x = $('sheet').querySelector(where); if (x) x.value = value; }
   $('sheet').scrollTop = keep;
+  if (focus) {
+    const x = $('sheet').querySelector(focus); x?.focus({ preventScroll: true });
+    if (caret && x?.setSelectionRange) x.setSelectionRange(...caret);
+  }
   $('back').onclick = home;
   nextQuotaUpdate = 0; refreshQuotas();
   $('s-tour').onclick = () => Tour.open();
-  $('sheet').querySelectorAll('.tabs [data-tab]').forEach(b => b.onclick = () => {
-    setTab = b.dataset.tab; $('sheet').scrollTop = 0;
-    $('sheet').querySelectorAll('.tabs [data-tab]').forEach(x => x.setAttribute('aria-pressed', x === b));
-    $('sheet').querySelectorAll('[data-pane]').forEach(p => p.hidden = p.dataset.pane !== setTab);
-  });
+  $('sheet').querySelectorAll('.set-nav [data-tab]').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+  $('sheet').querySelectorAll('[data-spot]').forEach(b => b.onclick = () => goSpot(b.dataset.spot));
   if ($('s-forget')) $('s-forget').onclick = () => armed($('s-forget'), 'Точно?', () => api('voices/forget').then(openSettings, fail));
   $('s-folder').onclick = () => api('open_folder').catch(fail);
+  $('reach-go').onclick = async () => {
+    const out = $('reach'), b = $('reach-go'); b.disabled = true; out.className = 'd'; out.textContent = 'Проверяю…';
+    try {
+      const { services, proxy, relay } = await api('cloud/check'), bad = services.filter(x => x.state !== 'ok');
+      const say = { ok: 'открывается', denied: 'отказывает этой сети или стране', closed: 'не открывается, похоже, закрыт в сети', trouble: 'сейчас отвечает с ошибкой, повторите позже', code: 'недоступен: код доступа не принят' };
+      out.textContent = services.map(x => `${x.name} ${say[x.state]}`).join('. ') + '.' + (!bad.length ? (relay ? ' Через системный прокси.' : '') : relay ? (bad.some(x => x.state === 'code') ? ' Попросите новый код.' : ' Системный прокси не отвечает или закрыт в вашей сети.') : proxy ? ' Проверьте указанный прокси.'
+        : bad.some(x => x.state !== 'trouble') ? ' Включите «Использовать системный прокси». Или покажите это администратору: программе нужны api.groq.com и api.deepgram.com, порт 443.' : '');
+      out.classList.toggle('err', !!bad.length);
+    } catch (e) { out.textContent = e.message; out.classList.add('err'); }
+    b.disabled = false;
+  };
+  const relay = $('sheet').querySelector('[data-k="use_relay"]');
+  $('relay-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const input = $('relay-code'), code = input.value.trim();
+    if (!code) return $('relay-code').focus();
+    try { await api('settings', { relay_code: code, use_relay: true }); toast('Системный прокси включён'); input.value = ''; if (mine === ask) openSettings(); } catch (err) { fail(err); }
+  };
   $('cloud-form').onsubmit = async event => {
     event.preventDefault();
     try {
@@ -1190,15 +1401,25 @@ async function openSettings() {
     } catch (e) { fail(e); }
   };
   wireKeys(openSettings);
-  $('sheet').querySelectorAll('.terms').forEach(x => x.closest('.opt').classList.add('wide'));
-  const terms = $('sheet').querySelector('[data-k="live_terms"]').closest('.opt');
-  drawHistory(s, mine);
-  terms.insertAdjacentHTML('beforebegin', '<div class="opt" id="mt"></div>');
-  drawTranslator(mine);
+  drawTools(mine);
+  $('check-go').onclick = selfCheck;
+  const need = [...(s.can_transcribe ? [] : ['privacy_mode', 'offline_fallback']), ...(s.can_voice ? [] : ['voice_names'])];
+  for (const k of need) {                              // инструмент для этого ещё не скачан
+    const el = $('sheet').querySelector(`[data-k="${k}"]`), d = el.closest('.opt').querySelector('.d');
+    if (k !== 'privacy_mode') el.checked = false;
+    if (!el.checked) el.disabled = true;
+    d.innerHTML = (k === 'voice_names' ? 'Нужна модель голосов, 25 МБ.' : 'Нужно распознавание на этом компьютере.') + ' <button class="linkish" type="button">Скачать</button>';
+    d.querySelector('button').onclick = (e) => { e.preventDefault(); goSpot('local'); };
+  }
+  const ai = $('sheet').querySelector('[data-k="ai_enabled"]'), sum = $('sheet').querySelector('[data-k="ai_summary"]');
+  const follow = () => { sum.disabled = !ai.checked; };
+  follow();
   $('sheet').querySelectorAll('[data-hotkey]').forEach(b => wireHotkey(b, b.textContent, b.dataset.hotkey));
   $('sheet').querySelectorAll('[data-k]').forEach(el => el.onchange = async () => {
+    if (el === relay) $('relay-form').hidden = el.checked && s.relay_code;
+    if (el === relay && el.checked && !s.relay_code) { el.checked = false; $('relay-code').focus(); return toast('Вставьте код доступа, его выдаёт владелец сервера'); }
     const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value;
-    try { await api('settings', { [el.dataset.k]: v }); toast('Сохранено'); } catch (e) { fail(e); openSettings(); }
+    try { await api('settings', { [el.dataset.k]: v }); toast('Сохранено'); el.defaultValue = el.value; follow(); if (['privacy_mode', 'diarization_engine', 'ai_enabled', 'ai_summary'].includes(el.dataset.k) && mine === ask) openSettings(); } catch (e) { fail(e); openSettings(); }
   });
 }
 $('gear').onclick = () => $('gear').getAttribute('aria-pressed') === 'true' ? home() : openSettings();
