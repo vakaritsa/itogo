@@ -12,6 +12,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .i18n import answer_in
 from .ai.llm import LLMError, chat_json
 from .privacy import is_private, require_cloud
 from .relay import route
@@ -155,7 +156,7 @@ def ask(root: Path, question: str, cfg, chat=chat_json, cloud: bool = True, rel:
     body = {"question": question, "today": date.today().isoformat(),
             "pieces": [{"id": i, "date": r["date"][:10], "title": r["title"], "who": r["who"], "text": r["text"]}
                        for i, r in enumerate(found, 1)]}
-    got = chat([{"role": "system", "content": _PROMPT},
+    got = chat([{"role": "system", "content": answer_in(_PROMPT)},
                 {"role": "user", "content": json.dumps(body, ensure_ascii=False)}],
                cfg.groq_api_key, cfg.dictation_ai_model, retries=1, sleep=lambda _: None, timeout=SECONDS,
                cloud_proxy=route(cfg), before_send=lambda: require_cloud(cfg))

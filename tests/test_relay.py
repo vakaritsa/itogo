@@ -179,6 +179,7 @@ def test_code_survives_line_breaks_from_chat():
 
 
 def test_route_and_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(relay, "PUBLIC_CODE", "")
     from types import SimpleNamespace
 
     from transcriber import settings
@@ -281,3 +282,42 @@ def test_tray_has_every_name_it_uses():
              if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     assert used - made - set(dir(builtins)) - {"__file__"} == set()
+
+
+def test_public_code_needs_no_typing(monkeypatch):
+    from types import SimpleNamespace
+
+    from transcriber import settings
+    monkeypatch.setattr(relay, "PUBLIC_CODE", CODE)
+    state = SimpleNamespace(cfg=Config(), recorder=None)
+    out = settings.apply(state, {"use_relay": True}, save_fn=lambda c: None, autostart_fn=lambda: False)
+    assert out["use_relay"] and out["relay_ready"] and not out["relay_code"] and CODE not in str(out)
+    assert state.cfg.relay_code == "" and relay.route(state.cfg).startswith("http://127.0.0.1:")
+    relay.tidy(Config())
+
+
+def test_public_code_leaves_room_for_personal_ones(running, monkeypatch):
+    monkeypatch.setattr(server, "PUBLIC_IP", 2)
+    running["users"].save({**running["users"].load(), server.PUBLIC: server.digest("public-public-public")})
+    common = relay.Bridge(relay.parse(server.access_code(running["folder"], "127.0.0.1", running["port"], "public-public-public")))
+    held = [through(common.url) for _ in range(2)]
+    assert [x[1] for x in held] == ["200", "200"] and through(common.url)[1] == "429"
+    assert through(relay.Bridge(relay.parse(running["code"])).url)[1] == "200"
+
+
+def test_public_traffic_ends_for_the_day_and_returns(running, monkeypatch):
+    monkeypatch.setattr(server, "DAY_IP", 100_000)
+    running["users"].save({server.PUBLIC: server.digest("public-public-public")})
+    b = relay.Bridge(relay.parse(server.access_code(running["folder"], "127.0.0.1", running["port"], "public-public-public")))
+    s, code = through(b.url)
+    assert code == "200"
+    got = 0
+    try:
+        s.sendall(b"x" * 400_000)
+        while part := s.recv(65536):
+            got += len(part)
+    except OSError:
+        pass
+    assert got < 400_000 and through(b.url)[1] == "429"
+    running["relay"].day = "вчера"
+    assert through(b.url)[1] == "200"

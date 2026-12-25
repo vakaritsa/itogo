@@ -137,7 +137,11 @@
   // left — кружок у левого края: стрелка открывается вправо, а окно двигается само, поэтому без анимации
   function setView(v, left) { document.body.toggleAttribute('data-left', !!left); document.body.dataset.view = v; }
   function setGlass(on) { document.body.toggleAttribute('data-glass', on); }
+  const kept = JSON.parse(sessionStorage.getItem('view') || 'null');
+  if (kept) { sessionStorage.removeItem('view'); setView(kept[0], kept[1]); setGlass(kept[2]); }
   const $ = (id) => document.getElementById(id);
+  const EN = document.documentElement.lang === 'en', APPS = { '\u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442': 'Yandex Telemost', '\u0411\u0438\u0442\u0440\u0438\u043a\u044124': 'Bitrix24', '\u041a\u043e\u043d\u0442\u0443\u0440.\u0422\u043e\u043b\u043a': 'Kontur.Talk' };
+  const app = (n) => EN && APPS[n] || n;
   const KIND = { meeting: 'Встреча', mic: 'Микрофон', auto: 'Автозапись' };
 
   function clock(sec) {
@@ -198,7 +202,7 @@
 
     const active = r.state === 'recording', paused = r.state === 'paused' && r.session;
     const warning = active ? r.audio_warning || r.device_error : '';
-    const source = r.source_app || KIND[r.kind] || 'Запись';
+    const source = app(r.source_app) || KIND[r.kind] || 'Запись';
     let label = 'Готов', sub = '';
     mode = 'idle';
     if (active) {
@@ -207,7 +211,7 @@
       sub = clock(r.elapsed || 0);
     } else if (paused) {
       mode = 'paused';
-      label = 'Пауза · ' + (r.source_app || KIND[r.kind] || 'запись');
+      label = 'Пауза · ' + (app(r.source_app) || KIND[r.kind] || 'запись');
       sub = clock(r.elapsed || 0);
     } else if (r.device_error) {
       mode = 'fault'; label = 'Нет звука'; sub = r.device_error;
@@ -222,7 +226,7 @@
     } else if (r.state === 'paused') {
       label = 'Пауза';
     } else if (s.meeting && s.meeting.app) {
-      sub = 'идёт ' + s.meeting.app;
+      sub = 'идёт ' + app(s.meeting.app);
     }
     const dict = s.dictation || {};
     const listening = dict.phase === 'listen', dictating = listening || dict.phase === 'work';
@@ -258,14 +262,22 @@
       : done ? ['done/open', 'Открыть', 'done/later', 'Позже']
       : ['prompt/accept', 'Записать', 'prompt/dismiss', 'Не сейчас'];
     if (quiet) $('q').replaceChildren('Тихо уже ', bold(Math.round(r.quiet / 60) + ' мин'), '. Остановить запись?');
-    else if (prompt) $('q').replaceChildren('Идёт ', bold(prompt), '. Записать?');
+    else if (prompt) $('q').replaceChildren('Идёт ', bold(app(prompt)), '. Записать?');
     else if (done) $('q').replaceChildren('Итог готов: ', bold(done.title));
     $('q').title = done ? done.title : '';
     [$('yes').dataset.act, $('yes').textContent, $('no').dataset.act, $('no').textContent] = ask;
   }
 
   async function refresh() {
-    try { render(await (await fetch('/api/state?full=false')).json()); } catch (e) {}
+    try {
+      const s = await (await fetch('/api/state?full=false')).json();
+      if (s.language && s.language !== document.documentElement.lang) {       // язык сменили: вид окна помним
+        const b = document.body;
+        sessionStorage.setItem('view', JSON.stringify([b.dataset.view, 'left' in b.dataset, 'glass' in b.dataset]));
+        return location.reload();
+      }
+      render(s);
+    } catch (e) {}
   }
   // во время записи чаще — чтобы столбики уровней жили
   (function loop() {

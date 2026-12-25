@@ -92,6 +92,6 @@ def reach(cfg, opener=None) -> list[dict]:
         except urllib.error.HTTPError as e:
             state = "ok" if e.code in (400, 401) else "denied" if e.code in (403, 451) else "trouble"
         except OSError as e:             # посредник отвечает на CONNECT: 407 — не узнал код
-            state = "code" if "407" in str(e) else "closed"
+            state = "code" if "407" in str(e) else "busy" if "429" in str(e) else "closed"
         out.append({"name": title, "state": state})
     return out

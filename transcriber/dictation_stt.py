@@ -15,6 +15,7 @@ from . import speechpack, vocab
 from .ai.enhance import ai_allowed
 from .ai.llm import chat_json
 from .capture.vad import voiced_frames
+from .i18n import language
 from .dictation_text import phrases, polish, quick_phrase, safe_edit
 from .quota import reserved
 from .privacy import CloudBlocked, enabled, require_cloud
@@ -86,7 +87,7 @@ def transcribe(pcm: bytes, cfg, *, private: bool) -> str:
         return ""
     run = copy.copy(cfg)
     if run.language == "multi":
-        run.language = "ru"              # настройка про созвоны; диктуют по-русски
+        run.language = language()        # настройка про созвоны; диктуют на языке программы
     if private:
         from .config import AlwaysOn
         run.always_on = AlwaysOn(privacy_mode=True, noise_floor=cfg.always_on.noise_floor)

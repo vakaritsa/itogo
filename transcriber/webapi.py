@@ -12,18 +12,35 @@ from urllib.parse import quote, urlsplit
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
+from jinja2 import Environment, FunctionLoader, select_autoescape
 
 from .atomic import lock_for, write_text
 from .capture.recorder import KINDS
 from . import library_api
-from . import brand, history, keys, local_tools, sensitive, settings, share, updates, vocab, voices, winshell
+from . import brand, history, i18n, keys, local_tools, sensitive, settings, share, updates, vocab, voices, winshell
 from .ai.enhance import raw_path
 from .privacy import enabled, is_private
 from .journal import (RenameError, check_task, clean_title, list_entries, parse_frontmatter, read_entry, rename_file,
                       rename_speaker, resolve_entry, set_title, speakers)
 
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "testserver")   # последний — тесты
-TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+PAGES = Path(__file__).parent / "templates"
+
+
+def _templates(language: str) -> Jinja2Templates:
+    """Свой набор страниц на каждый язык: русские куски заменяются до сборки страницы."""
+    def load(name):
+        path = PAGES / name
+        text, seen = path.read_text(encoding="utf-8"), path.stat().st_mtime
+        return (text if language == i18n.RU else i18n.english_page(text)), None, lambda: path.stat().st_mtime == seen
+    return Jinja2Templates(env=Environment(loader=FunctionLoader(load), autoescape=select_autoescape()))
+
+
+TEMPLATES = {language: _templates(language) for language in (i18n.RU, i18n.EN)}
+
+
+def _page(request, name: str, context: dict):
+    return TEMPLATES[i18n.language()].TemplateResponse(request, name, context)
 
 
 def build_app(state) -> FastAPI:
@@ -43,18 +60,30 @@ def build_app(state) -> FastAPI:
                                 status_code=403)
         return await call_next(request)
 
+    @app.exception_handler(HTTPException)
+    async def told(request: Request, exc: HTTPException):
+        return JSONResponse({"detail": i18n.tr(exc.detail)}, status_code=exc.status_code)
+
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request, glass: bool = False):
         # заставка — один раз за запуск программы, а не при каждом открытии окна
         intro, shown["intro"] = not shown["intro"], True
-        return TEMPLATES.TemplateResponse(request, "panel.html",
+        return _page(request, "panel.html",
                                           {"name": brand.NAME, "mark": brand.MARK,
                                            "glass": glass, "intro": intro,
+                                           "side_width": int(getattr(state.cfg, "side_width", 306)), "side_folded": bool(getattr(state.cfg, "side_folded", False)),
                                            "tour": "tour" not in str(getattr(state.cfg, "seen_hints", "")).split(",")})
 
     @app.get("/api/state")
     def api_state(full: bool = True):
-        return state.snapshot(full=full)
+        found = state.snapshot(full=full)
+        for part in ("recorder", "intake", "ai"):            # только сообщения программы, не имена встреч
+            found[part] = i18n.deep(found[part], ("error", "audio_warning", "device_error"))
+        found["language"] = i18n.language()
+        if found["dictation"]:
+            found["dictation"]["hotkey"] = i18n.tr(found["dictation"]["hotkey"])
+        found["ai"]["errors"] = {rel: i18n.tr(text) for rel, text in found["ai"]["errors"].items()}
+        return found
 
     library_api.register(app, state)
 
@@ -83,7 +112,7 @@ def build_app(state) -> FastAPI:
     # --- панелька записи ---
     @app.get("/toolbar", response_class=HTMLResponse)
     def toolbar(request: Request):
-        return TEMPLATES.TemplateResponse(request, "toolbar.html",
+        return _page(request, "toolbar.html",
                                           {"name": brand.NAME, "mark": brand.MARK})
 
     @app.post("/api/record/start")
@@ -253,7 +282,7 @@ def build_app(state) -> FastAPI:
 
         entries = list_entries(state.cfg.always_on.root)
         entry = next((e for e in entries if e["rel"] == rel), None)
-        return {"series": entry and series.suggest(entry, entries)}
+        return {"series": i18n.deep(entry and series.suggest(entry, entries), ("days",))}
 
     @app.post("/api/series")
     def api_series(body: dict = Body(default={})):
@@ -318,8 +347,8 @@ def build_app(state) -> FastAPI:
         own = getattr(state.cfg, "share_words", "")
         hide = sensitive.pattern(own) if body.get("hide") is True else None
         # буфер помнит путь к файлу: другая версия не должна лечь на место скопированной
-        some = "" if parts == list(share.PARTS) else " — " + ", ".join(parts).lower() if parts else ""
-        stem = path.stem + some + (" (для отправки)" if hide else "")
+        some = "" if parts == list(share.PARTS) else " — " + ", ".join(map(i18n.label, parts)).lower() if parts else ""
+        stem = path.stem + some + (i18n.tr(" (для отправки)") if hide else "")
         if action == "text":
             d = share.collect(md, parts)
             return {"text": share.as_text(md, parts, hide),
@@ -409,7 +438,8 @@ def build_app(state) -> FastAPI:
                                       title=Path(name).stem,
                                       private=private or enabled(state.cfg))
             except RuntimeError as e:
-                raise HTTPException(400, str(e)) from e
+                print(f"Импорт: {e}")
+                raise HTTPException(400, f"Не удалось прочитать звук из «{name}». Возможно, это не аудио или файл повреждён.") from e
         return {"ok": True, "session": session.dir.name}
 
     # --- приёмка ---
@@ -569,7 +599,7 @@ def build_app(state) -> FastAPI:
             if action == "delete":
                 return {"ok": history.delete_live(state.cfg, id)}
             doc = share.write_docx(md, ("Разговор",), state.cfg.always_on.root / "export"
-                                   / f"Живой перевод {id}.docx")
+                                   / i18n.tr(f"Живой перевод {id}.docx"))
             winshell.copy_file(doc)
             return {"file": doc.name}
         except PermissionError as e:
@@ -580,11 +610,11 @@ def build_app(state) -> FastAPI:
     # --- живой перевод ---
     @app.get("/live", response_class=HTMLResponse)
     def live_page(request: Request):
-        return TEMPLATES.TemplateResponse(request, "live.html", {})
+        return _page(request, "live.html", {})
 
     @app.get("/api/live")
     def live_status(after: int = 0):
-        return state.live_status(after)
+        return {**i18n.deep(state.live_status(after), ("error", "notice")), "language": i18n.language()}
 
     @app.post("/api/cloud/check")
     def cloud_check():
@@ -595,7 +625,7 @@ def build_app(state) -> FastAPI:
     # --- локальные инструменты ---
     @app.get("/api/tools")
     def tools_status():
-        return local_tools.status(state.cfg)
+        return i18n.deep(local_tools.status(state.cfg))
 
     @app.post("/api/tools/{action}")
     def tools_action(action: str, body: dict = Body(default={})):
@@ -611,18 +641,26 @@ def build_app(state) -> FastAPI:
                 raise HTTPException(404, "Нет такой команды")
         except local_tools.ToolError as e:
             raise HTTPException(409, str(e)) from e
-        return local_tools.status(state.cfg)
+        return i18n.deep(local_tools.status(state.cfg))
+
+    @app.post("/api/support")
+    def support():
+        """Страница доната. Адрес только наш, из окна его не передают."""
+        if not brand.SUPPORT_URL:
+            raise HTTPException(404, "Ссылки для поддержки пока нет")
+        winshell.open_url(brand.SUPPORT_URL)
+        return {"ok": True}
 
     # --- обновления ---
     @app.get("/api/update")
     def update_status():
-        return updates.status()
+        return i18n.deep(updates.status(), ("error",))
 
     @app.post("/api/update/{action}")
     def update_action(action: str):
         try:
             if action == "check":
-                return updates.check(state.cfg)
+                return i18n.deep(updates.check(state.cfg), ("error",))
             if action == "get":
                 updates.get(state.cfg)
             elif action == "cancel":
@@ -635,13 +673,13 @@ def build_app(state) -> FastAPI:
                 raise HTTPException(404, "Нет такой команды")
         except updates.UpdateError as e:
             raise HTTPException(409, str(e)) from e
-        return updates.status()
+        return i18n.deep(updates.status(), ("error",))
 
     @app.post("/api/selfcheck")
     def self_check():
         from . import selfcheck
 
-        return {"rows": selfcheck.run(state)}
+        return {"rows": i18n.deep(selfcheck.run(state))}
 
     @app.post("/api/live/reply")
     def live_reply(body: dict = Body(default={})):

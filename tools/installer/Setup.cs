@@ -17,16 +17,39 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("1.17.0.0")]
+[assembly: AssemblyVersion("1.18.0.0")]
 
 static class Setup
 {
-    const string App = "Itogo", Version = "1.17.0";
+    const string App = "Itogo", Version = "1.18.0";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Itogo";
     // то, что принадлежит программе; config.json, voices.json, dictionary.json и logs — пользователю
     static readonly string[] Parts = { "python", "transcriber", "tools", "ffmpeg" };
     static readonly string[] UserFiles = { "config.json", "voices.json", "dictionary.json", "series.json",
         @"tools\groq_proxy.py", @"python\Lib\site-packages\sitecustomize.py" };
+
+    // --- язык ---
+    static bool english = !Russian();
+
+    static bool Russian()
+    {
+        try
+        {
+            string saved = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Itogo", "profile", "config.json");
+            if (File.Exists(saved))              // программа уже стоит: до выбора языка она была русской
+                return !System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(saved), "\"ui_language\"\\s*:\\s*\"en\"");
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
+                if (k != null) return true;      // старая установка, профиль ещё не перенесён
+        }
+        catch (Exception) { }
+        return new[] { "ru", "uk", "be", "kk", "ky" }.Contains(
+            System.Globalization.CultureInfo.InstalledUICulture.TwoLetterISOLanguageName)
+            || new[] { "ru", "uk", "be", "kk", "ky" }.Contains(
+            System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName);
+    }
+
+    static string T(string ru, string en) { return english ? en : ru; }
 
     static string DefaultDir
     {
@@ -83,13 +106,15 @@ static class Setup
     public static void Install(string dir, bool desktop, bool autostart, Action<int> progress)
     {
         if (Directory.Exists(dir) && !IsOurs(dir) && !OnlyUserFiles(dir))
-            throw new Exception("Папка занята другими файлами:\n" + dir);
+            throw new Exception(T("Папка занята другими файлами:\n", "This folder contains other files:\n") + dir);
         // Держим блокировку программы до конца: случайно открытая Itogo не запустится посреди замены файлов.
         bool free;
         using (new Mutex(false, @"Local\AgentTranscribator.Tray", out free))
         {
-            if (!free) throw new Exception("Завершите запись и выйдите из Itogo через значок в трее. Затем повторите установку.");
-            if (AppRunning(dir, false)) throw new Exception("Завершите запись и закройте Itogo и посредник. Затем повторите.");
+            if (!free) throw new Exception(T("Завершите запись и выйдите из Itogo через значок в трее. Затем повторите установку.",
+                "Finish recording and quit Itogo from its tray icon. Then run the setup again."));
+            if (AppRunning(dir, false)) throw new Exception(T("Завершите запись и закройте Itogo и посредник. Затем повторите.",
+                "Finish recording and close Itogo. Then try again."));
             Copy(dir, desktop, autostart, progress);
         }
     }
@@ -124,7 +149,8 @@ static class Setup
             {
                 p.WaitForExit();
                 if (p.ExitCode != 0)
-                    throw new Exception("Не удалось перенести настройки Itogo. Проверьте файлы JSON в старой папке и доступ к профилю Windows. Ярлыки не изменены.");
+                    throw new Exception(T("Не удалось перенести настройки Itogo. Проверьте файлы JSON в старой папке и доступ к профилю Windows. Ярлыки не изменены.",
+                        "Could not move the Itogo settings. Check the JSON files in the old folder and access to your Windows profile. Shortcuts were not changed."));
             }
             Link(Environment.SpecialFolder.Programs, dir);
             if (desktop) Link(Environment.SpecialFolder.DesktopDirectory, dir);
@@ -159,7 +185,7 @@ static class Setup
             entry.ExtractToFile(temporary, false);
             // Обе копии на одном томе. MOVEFILE_REPLACE_EXISTING заменяет файл одним переименованием.
             if (!MoveFileEx(temporary, path, 1))
-                throw new IOException("Не удалось обновить " + path,
+                throw new IOException(T("Не удалось обновить ", "Could not update ") + path,
                     new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()));
         }
         finally { File.Delete(temporary); }
@@ -196,7 +222,7 @@ static class Setup
         dynamic lnk = ((dynamic)Activator.CreateInstance(t)).CreateShortcut(LinkPath(folder));
         lnk.TargetPath = Path.Combine(dir, "Itogo.exe");
         lnk.WorkingDirectory = dir;
-        lnk.Description = "Запись и итоги созвонов";
+        lnk.Description = T("Запись и итоги созвонов", "Call recording and summaries");
         lnk.Save();
     }
 
@@ -247,8 +273,9 @@ static class Setup
         if (from == null)
         {
             string here = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-            if (!silent && MessageBox.Show("Удалить Itogo?\n\nВстречи, настройки, ключи и знакомые голоса останутся на компьютере. "
-                    + @"Профиль хранится в %LOCALAPPDATA%\Itogo\profile.", App,
+            if (!silent && MessageBox.Show(T("Удалить Itogo?\n\nВстречи, настройки, ключи и знакомые голоса останутся на компьютере. Профиль хранится в ",
+                    "Uninstall Itogo?\n\nYour meetings, settings, keys and known voices will stay on this computer. The profile is kept in ")
+                    + @"%LOCALAPPDATA%\Itogo\profile.", App,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return 0;
             // свой же exe из папки не удалить, поэтому дальше работает копия
             string copy = Path.Combine(Path.GetTempPath(), "ItogoUninstall.exe");
@@ -263,7 +290,7 @@ static class Setup
         AppRunning(dir, true);
         foreach (string p in Parts) Remove(Path.Combine(dir, p));
         Remove(Path.Combine(dir, "logs"));
-        foreach (string f in new[] { "THIRD_PARTY.txt", "access.txt", "Itogo.exe", "Uninstall.exe" })
+        foreach (string f in new[] { "THIRD_PARTY.txt", "access.txt", "language.txt", "Itogo.exe", "Uninstall.exe" })
             File.Delete(Path.Combine(dir, f));
         if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
@@ -272,7 +299,7 @@ static class Setup
         foreach (var f in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.Startup,
                                   Environment.SpecialFolder.DesktopDirectory }) File.Delete(LinkPath(f));
         Registry.CurrentUser.DeleteSubKey(Key, false);
-        if (!silent) MessageBox.Show("Itogo удалён.", App);
+        if (!silent) MessageBox.Show(T("Itogo удалён.", "Itogo has been uninstalled."), App);
         return 0;
     }
 
@@ -283,6 +310,8 @@ static class Setup
         readonly CheckBox desktop = new CheckBox(), autostart = new CheckBox();
         readonly ProgressBar bar = new ProgressBar();
         readonly Label note = new Label();
+        readonly RadioButton russian = new RadioButton(), eng = new RadioButton();
+        readonly LinkLabel privacy = new LinkLabel();
         bool done, busy;
 
         readonly bool update;
@@ -297,7 +326,7 @@ static class Setup
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(460, 300);
+            ClientSize = new Size(460, 336);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -325,19 +354,28 @@ static class Setup
             };
             var title = new Label { Text = App, Font = new Font("Segoe UI Semibold", 24),
                 Location = new Point(98, 30), AutoSize = true };
-            note.Text = "Записывает созвоны, расшифровывает и пишет итог.";
             note.Location = new Point(32, 100);
             note.Size = new Size(396, 46);
-            desktop.Text = "Ярлык на рабочем столе";
-            desktop.Location = new Point(34, 150);
-            autostart.Text = "Запускать вместе с Windows";
-            autostart.Location = new Point(34, 178);
+            russian.Text = "Русский";
+            eng.Text = "English";
+            russian.Location = new Point(34, 146);
+            eng.Location = new Point(150, 146);
+            foreach (var c in new[] { russian, eng }) c.AutoSize = true;
+            eng.Checked = english;
+            russian.Checked = !english;
+            eng.CheckedChanged += (s, e) => { english = eng.Checked; Words(); };
+            privacy.Location = new Point(32, 300);
+            privacy.AutoSize = true;
+            privacy.LinkColor = Color.FromArgb(190, 190, 190);
+            privacy.ActiveLinkColor = Color.White;
+            privacy.LinkClicked += (s, e) => Process.Start("https://github.com/vakaritsa/itogo/blob/main/PRIVACY.md");
+            desktop.Location = new Point(34, 176);
+            autostart.Location = new Point(34, 204);
             foreach (var c in new[] { desktop, autostart }) { c.Checked = true; c.AutoSize = true; }
             bar.Location = new Point(32, 166);
             bar.Size = new Size(396, 10);
             bar.Visible = false;
-            go.Text = "Установить";
-            go.Location = new Point(32, 232);
+            go.Location = new Point(32, 244);
             go.Size = new Size(396, 42);
             go.FlatStyle = FlatStyle.Flat;
             go.FlatAppearance.BorderSize = 0;
@@ -346,12 +384,23 @@ static class Setup
             go.Font = new Font("Segoe UI Semibold", 11);
             go.Click += Click;
             AcceptButton = go;
-            Controls.AddRange(new Control[] { logo, title, note, desktop, autostart, bar, go });
+            Controls.AddRange(new Control[] { logo, title, note, russian, eng, desktop, autostart, bar, go, privacy });
+            Words();
             FormClosing += (s, e) => e.Cancel = busy;
             if (!update) return;
             // ярлыки и автозапуск человек уже настроил: при обновлении их не трогаем
             desktop.Checked = autostart.Checked = desktop.Visible = autostart.Visible = false;
+            russian.Visible = eng.Visible = privacy.Visible = false;
             Shown += (s, e) => go.PerformClick();
+        }
+
+        void Words()
+        {
+            note.Text = T("Записывает созвоны, расшифровывает и пишет итог.", "Records your calls, transcribes them and writes the summary.");
+            desktop.Text = T("Ярлык на рабочем столе", "Desktop shortcut");
+            autostart.Text = T("Запускать вместе с Windows", "Start with Windows");
+            go.Text = T("Установить", "Install");
+            privacy.Text = T("Куда уходят данные", "Where your data goes");
         }
 
         new void Click(object s, EventArgs e)
@@ -363,9 +412,9 @@ static class Setup
                 return;
             }
             busy = true;
-            go.Enabled = desktop.Visible = autostart.Visible = false;
+            go.Enabled = desktop.Visible = autostart.Visible = russian.Visible = eng.Visible = false;
             bar.Visible = true;
-            note.Text = update ? "Обновляю Itogo до версии " + Version + "…" : "Устанавливаю…";
+            note.Text = update ? T("Обновляю Itogo до версии ", "Updating Itogo to version ") + Version + "…" : T("Устанавливаю…", "Installing…");
             bool d = desktop.Checked, a = autostart.Checked;
             var work = new Thread(() =>
             {
@@ -377,6 +426,10 @@ static class Setup
                     Install(dir, d, a, p => { if (p != last) { last = p; BeginInvoke((Action)(() => bar.Value = p)); } });
                 }
                 catch (Exception x) { error = x.Message; }
+                // программа заберёт выбор при запуске; при обновлении язык уже в настройках
+                if (error == null && !update)
+                    try { File.WriteAllText(Path.Combine(dir, "language.txt"), english ? "en" : "ru"); }
+                    catch (Exception) { }
                 BeginInvoke((Action)(() => Finish(error)));
             }) { IsBackground = true };
             work.SetApartmentState(ApartmentState.STA);
@@ -390,15 +443,16 @@ static class Setup
             bar.Visible = false;
             if (error != null)
             {
-                note.Text = "Не получилось: " + error;
-                go.Text = "Повторить";
+                note.Text = T("Не получилось: ", "Something went wrong: ") + error;
+                go.Text = T("Повторить", "Try again");
                 return;
             }
             done = true;
             if (update) { go.PerformClick(); return; }
-            note.Text = HasWebView() ? "Готово. Значок появится в трее, рядом с часами."
-                : "Готово, но нужен Microsoft Edge WebView2. Установите его с сайта Microsoft и запустите Itogo.";
-            go.Text = "Запустить";
+            note.Text = HasWebView() ? T("Готово. Значок появится в трее, рядом с часами.", "Done. The icon will appear in the tray, next to the clock.")
+                : T("Готово, но нужен Microsoft Edge WebView2. Установите его с сайта Microsoft и запустите Itogo.",
+                    "Done, but Microsoft Edge WebView2 is required. Install it from the Microsoft website, then start Itogo.");
+            go.Text = T("Запустить", "Start");
         }
     }
 }

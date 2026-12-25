@@ -145,7 +145,8 @@ class AlwaysOn:
 @dataclass
 class Config:
     model_size: str = "large-v3"       # large-v3 | medium | small
-    language: str = "ru"                 # "multi" — русский и английский вперемешку
+    ui_language: str = ""                # язык окон и итогов: ru | en; пусто — ещё не выбран
+    language: str = "ru"                 # "en" — английский; "multi" — русский и английский вперемешку
     compute_type: str = "int8"          # int8 для CPU
     num_speakers: str = "auto"          # "auto" или число в виде строки
     hf_token: str = ""                   # токен Hugging Face для pyannote
@@ -176,6 +177,8 @@ class Config:
     share_words: str = ""                # свои слова, о которых предупредить перед отправкой
     seen_hints: str = ""                 # показанные подсказки через запятую: tour, dict
     dictation_history: bool = True       # хранить последние диктовки на этом компьютере
+    side_width: int = 306                # ширина левого блока главного окна
+    side_folded: bool = False
     live_history: bool = True            # хранить текст живого перевода
     dictation_model: str = "whisper-large-v3-turbo"
     # отдельная модель: быстрее, и её лимит не отнимает итоги у встреч
@@ -211,7 +214,7 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     if path == CONFIG_PATH:
         prepare_profile()
     if not path.exists():
-        return Config()
+        return first_run(Config())
     data = json.loads(path.read_text(encoding="utf-8"))
     ao_raw = data.pop("always_on", {}) or {}
     known_ao = {f for f in AlwaysOn.__dataclass_fields__}
@@ -219,6 +222,33 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     known = {f for f in Config.__dataclass_fields__} - {"always_on"}
     cfg = Config(**{k: v for k, v in data.items() if k in known})
     cfg.always_on = ao
+    if cfg.ui_language not in ("ru", "en"):
+        cfg.ui_language = "ru"               # настройки из времён, когда язык был один
+    return cfg
+
+
+def first_run(cfg: Config) -> Config:
+    """Настроек ещё нет: язык берём у Windows, речь на созвонах — на нём же."""
+    from .i18n import windows_language
+
+    cfg.ui_language = cfg.language = windows_language()
+    return cfg
+
+
+def seed_language(cfg: Config, path: Path = ROOT / "language.txt", config: Path = CONFIG_PATH, save=None) -> Config:
+    """Язык, выбранный в установщике: перенести в настройки и стереть."""
+    if not path.is_file():
+        return cfg
+    try:
+        picked = path.read_text(encoding="utf-8-sig").strip()
+        if picked in ("ru", "en"):
+            cfg.ui_language = picked
+            if not config.exists():              # у действующих настроек язык созвонов не трогаем
+                cfg.language = picked
+            (save or save_config)(cfg)
+        path.unlink()
+    except (OSError, ValueError):
+        pass
     return cfg
 
 

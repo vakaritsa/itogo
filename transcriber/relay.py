@@ -22,6 +22,9 @@ from urllib.parse import urlsplit
 
 HOSTS = {"api.groq.com:443", "api.deepgram.com:443"}
 DIAL_SEC, IDLE_SEC, TAIL_SEC = 15, 900, 3
+# Место для общего кода; пусто — нужен личный. Общий узнает любой, кто открыл этот файл, поэтому сервер сам ограничивает места и трафик.
+# Ключей и разговоров он не открывает. Сменить: relay.py revoke all, relay.py add all АДРЕС.
+PUBLIC_CODE = ""
 NOWHERE = "http://127.0.0.1:1"     # код испорчен: лучше ошибка связи, чем запрос мимо посредника
 
 
@@ -48,6 +51,11 @@ def parse(code: str) -> Access:
     if not good:
         raise bad
     return Access(host, port, token, mark)
+
+
+def code_of(cfg) -> str:
+    """Личный код, если его вставили, иначе общий."""
+    return getattr(cfg, "relay_code", "") or PUBLIC_CODE
 
 
 def _upstream(cfg) -> str:
@@ -183,7 +191,7 @@ _bridges: dict[tuple, Bridge] = {}       # (доступ, прокси орга�
 
 def _key(cfg) -> tuple | None:
     try:
-        return parse(getattr(cfg, "relay_code", "")), _upstream(cfg)
+        return parse(code_of(cfg)), _upstream(cfg)
     except ValueError:
         return None
 

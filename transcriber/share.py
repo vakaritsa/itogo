@@ -10,27 +10,27 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from .i18n import label, tr
 from .journal import parse_frontmatter, speakers
 
 PARTS = ("Кратко", "Решения", "Задачи", "Разговор")
 _TURN = re.compile(r"^\*\*(.+?)\*\* \(([\d:]+)\)\s*$")
 
 
-MONTHS = ("января февраля марта апреля мая июня июля августа сентября октября "
-          "ноября декабря").split()
+MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря"
 
 
 def _date(text: str) -> str:
     m = re.match(r"(\d{4})-(\d\d)-(\d\d)(?: (\d\d:\d\d))?", text)
     if not m or not 1 <= int(m[2]) <= 12:
         return text
-    day = f"{int(m[3])} {MONTHS[int(m[2]) - 1]} {m[1]}"
+    day = f"{int(m[3])} {tr(MONTHS).split()[int(m[2]) - 1]} {m[1]}"
     return f"{day}, {m[4]}" if m[4] else day
 
 
 def _duration(text: str) -> str:
     units = {"h": "ч", "m": "мин", "s": "с"}
-    return re.sub(r"0?(\d+)([hms])", lambda m: f"{m[1]} {units[m[2]]}", text)
+    return re.sub(r"0?(\d+)([hms])", lambda m: f"{m[1]} {tr(units[m[2]])}", text)
 
 
 def collect(md: str, parts, hide=None) -> dict:
@@ -62,8 +62,8 @@ def collect(md: str, parts, hide=None) -> dict:
     if hide is not None:
         task_done = [done for done, line in zip(task_done, found["Задачи"]) if not hide.search(line)]
         found = {p: [x for x in lines if not hide.search(x)] for p, lines in found.items()}
-    title = fm.get("title") or "Разговор"
-    info = [fm.get("source_app", ""), _date(fm.get("date", "")),
+    title = fm.get("title") or label("Разговор")
+    info = [label(fm.get("source_app", "")), _date(fm.get("date", "")),
             _duration(fm.get("duration", ""))]
     people = fm.get("participants") or speakers(md)
     if hide is not None:
@@ -75,13 +75,22 @@ def collect(md: str, parts, hide=None) -> dict:
                          for p in PARTS if p in parts and found[p]]}
 
 
+def _shown(section: str, item: str) -> str:
+    """Подписи на языке программы. Только при выводе: скрытые строки ищутся по исходному тексту."""
+    if section != "Разговор":
+        return label(item)
+    who, at, said = item.partition(" (")
+    return label(who) + at + said
+
+
 def as_text(md: str, parts, hide=None) -> str:
     d = collect(md, parts, hide)
     out = [d["title"], d["info"]]
     if d["people"]:
-        out.append(f"Участники: {d['people']}")
+        out.append(f"{label('Участники')}: {', '.join(map(label, d['people'].split(', ')))}")
     for name, items in d["sections"]:
-        out += ["", name]
+        items = [_shown(name, x) for x in items]
+        out += ["", label(name)]
         out += items if name == "Разговор" else [f"• {x}" for x in items]
     return "\n".join(out) + "\n"
 
@@ -120,9 +129,10 @@ def write_docx(md: str, parts, dst: Path, hide=None) -> Path:
     body = [_p(d["title"], size=36, bold=True, after=60),
             _p(d["info"], size=20, color="5A6B70", after=40)]
     if d["people"]:
-        body.append(_p(f"Участники: {d['people']}", size=20, color="5A6B70"))
+        body.append(_p(f"{label('Участники')}: {', '.join(map(label, d['people'].split(', ')))}", size=20, color="5A6B70"))
     for name, items in d["sections"]:
-        body.append(_p(name, size=26, bold=True, before=320))
+        items = [_shown(name, x) for x in items]
+        body.append(_p(label(name), size=26, bold=True, before=320))
         if name == "Задачи":
             body += [_p(("☑ " if done else "☐ ") + item, indent=True)
                      for item, done in zip(items, d["task_done"])]

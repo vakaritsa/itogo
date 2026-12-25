@@ -85,12 +85,17 @@
     const [en, ru] = $('now').children;
     en.textContent = s.interim || ''; ru.textContent = s.interim_ru || '';
     const trouble = s.error || s.notice;
-    $('state').textContent = trouble || (on ? `${s.local ? 'Перевод на этом компьютере' : 'Перевод через Groq'} · речи ${String(s.minutes).replace('.', ',')} мин` : 'Перевод выключен');
+    $('state').textContent = trouble || (on ? `${s.local ? 'Перевод на этом компьютере' : 'Перевод через Groq'} · речи ${String(s.minutes).replace('.', document.documentElement.lang === 'en' ? '.' : ',')} мин` : 'Перевод выключен');
     $('state').classList.toggle('warn', !!trouble);
     if (stick) list.scrollTop = list.scrollHeight;
   }
   (async function loop() {
-    try { render(await (await fetch('/api/live?after=' + settled())).json()); } catch (e) {}
+    try {
+      const s = await (await fetch('/api/live?after=' + settled())).json();
+      // язык сменили: перечитать окно, если в нём не пишут ответ
+      if (s.language && s.language !== document.documentElement.lang && !$('answer').value) return location.reload();
+      render(s);
+    } catch (e) {}
     setTimeout(loop, on ? 400 : 1500);
   })();
   $('toggle').onclick = async () => {

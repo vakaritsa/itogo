@@ -49,7 +49,7 @@ def transcribe_segments(path: Path, cfg, groq_fn=None, local_fn=None,
     if not enabled(cfg) and cfg.groq_api_key:
         try:
             # русская подсказка заставляет Whisper переводить английскую речь на русский
-            prompt = "" if cfg.language == "multi" else vocab.stt_prompt(cfg)
+            prompt = "" if cfg.language != "ru" else vocab.stt_prompt(cfg)
             check_cloud()
             segs = groq_fn(path, api_key=cfg.groq_api_key, model=cfg.groq_model,
                            language=cfg.language, prompt=prompt)

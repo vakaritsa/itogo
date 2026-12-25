@@ -12,8 +12,9 @@ import time
 
 import pystray
 
-from . import brand, glass
-from .config import ROOT, load_config, seed_access
+from . import brand, glass, i18n
+from .i18n import tr
+from .config import ROOT, load_config, seed_access, seed_language
 from .state import AppState
 from .tray_icons import icon_for
 
@@ -237,7 +238,7 @@ def _updater(state: AppState, icon: pystray.Icon, ui: dict,
             s = _status(snap)
             if s != last_icon:
                 icon.icon = icon_for(s)
-                icon.title = f"{brand.NAME} — {_TITLES.get(s, s)}"
+                icon.title = f"{brand.NAME} — {tr(_TITLES.get(s, s))}"
                 last_icon = s
             bar = ui.get("toolbar")
             if bar is not None:
@@ -274,6 +275,11 @@ def _updater(state: AppState, icon: pystray.Icon, ui: dict,
 
 _MUTEX_NAME = "Local\\AgentTranscribator.Tray"
 _mutex_handle = None          # держим до выхода, иначе Windows его закроет
+
+
+def says(text: str):
+    """Пункт меню на языке, который выбран сейчас."""
+    return lambda item: tr(text)
 
 
 def _already_running() -> bool:
@@ -339,7 +345,8 @@ def main() -> None:
     from .capture.session import recover_orphans
 
     try:
-        cfg = seed_access(load_config())
+        cfg = seed_access(seed_language(load_config()))
+        i18n.use(cfg.ui_language)
     except (OSError, ValueError, TypeError, AttributeError):
         import ctypes
 
@@ -397,7 +404,7 @@ def main() -> None:
             ui["live"].restore()
             ui["live"].show()
             return
-        win = webview.create_window("Itogo · Живой перевод", f"{URL}/live", width=820, height=420,
+        win = webview.create_window(tr("Itogo · Живой перевод"), f"{URL}/live", width=820, height=420,
                                     min_size=(360, 200), on_top=True, background_color="#1E1E1E")
 
         def closed():
@@ -422,7 +429,7 @@ def main() -> None:
         try:
             open_live()
         except LiveError as exc:
-            icon.notify(str(exc), "Itogo · Живой перевод")
+            icon.notify(tr(str(exc)), tr("Itogo · Живой перевод"))
         except Exception:
             logging.exception("окно живого перевода")
 
@@ -440,7 +447,7 @@ def main() -> None:
 
     def notify_dictation(message):
         try:
-            icon.notify(message, "Itogo · Диктовка")
+            icon.notify(tr(message), tr("Itogo · Диктовка"))
         except Exception:
             logging.warning("Не удалось показать уведомление диктовки")
 
@@ -470,44 +477,45 @@ def main() -> None:
         state.resume() if paused() else state.pause()
     icon = pystray.Icon("transcribator", icon_for("idle"), brand.NAME,
                         menu=pystray.Menu(
-                            pystray.MenuItem("Записать встречу",
+                            pystray.MenuItem(says("Записать встречу"),
                                              lambda i, it: state.start_recording("meeting"),
                                              visible=idle),
-                            pystray.MenuItem("Записать микрофон",
+                            pystray.MenuItem(says("Записать микрофон"),
                                              lambda i, it: state.start_recording("mic"),
                                              visible=idle),
-                            pystray.MenuItem(lambda item: "Продолжить запись" if paused()
-                                             else "Пауза", pause_or_resume,
+                            pystray.MenuItem(lambda item: tr("Продолжить запись") if paused()
+                                             else tr("Пауза"), pause_or_resume,
                                              visible=recording),
-                            pystray.MenuItem("Остановить запись",
+                            pystray.MenuItem(says("Остановить запись"),
                                              lambda i, it: state.stop_recording(),
                                              visible=recording),
-                            pystray.MenuItem("Завершить без расшифровки",
+                            pystray.MenuItem(says("Завершить без расшифровки"),
                                              lambda i, it: state.cancel_recording(
                                                  state._recorder_status().get("session")),
                                              visible=recording),
                             pystray.Menu.SEPARATOR,
-                            pystray.MenuItem("Живой перевод с английского", open_live_from_tray),
+                            pystray.MenuItem(says("Живой перевод с английского"), open_live_from_tray),
                             pystray.Menu.SEPARATOR,
-                            pystray.MenuItem(lambda item: "Диктовка · "
-                                             + state.dictation.status()["hotkey"], None, enabled=False),
-                            pystray.MenuItem("Скопировать диктовку",
+                            pystray.MenuItem(lambda item: tr("Диктовка") + " · "
+                                             + tr(state.dictation.status()["hotkey"]), None, enabled=False),
+                            pystray.MenuItem(says("Скопировать диктовку"),
                                              lambda i, it: state.dictation.copy_last()),
-                            pystray.MenuItem("Распознать ещё раз",
+                            pystray.MenuItem(says("Распознать ещё раз"),
                                              lambda i, it: state.dictation.retry(),
                                              visible=lambda item: state.dictation.status()["retry"]),
-                            pystray.MenuItem("Отменить и очистить · Ctrl+Alt+F10",
+                            pystray.MenuItem(says("Отменить и очистить · Ctrl+Alt+F10"),
                                              lambda i, it: state.dictation.cancel()),
                             pystray.Menu.SEPARATOR,
-                            pystray.MenuItem("Панелька записи", toggle_toolbar, default=True,
+                            pystray.MenuItem(says("Панелька записи"), toggle_toolbar, default=True,
                                              checked=lambda item: state.toolbar_visible()),
-                            pystray.MenuItem("Журнал и настройки", open_journal),
-                            pystray.MenuItem("Выход", quit_app)))
+                            pystray.MenuItem(says("Журнал и настройки"), open_journal),
+                            pystray.MenuItem(says("Выход"), quit_app)))
+    state.on_language = icon.update_menu
     icon.run_detached()
 
     def slow_start():
         try:
-            icon.notify("Первый запуск может занять минуту", brand.NAME)
+            icon.notify(tr("Первый запуск может занять минуту"), brand.NAME)
         except Exception:                    # уведомления выключены — не беда
             logging.info("уведомление о запуске не показано")
     _wait_for_server(slow_start)

@@ -16,3 +16,8 @@ Itogo — записывает созвоны, расшифровывает и �
 Профиль Windows находится в %LOCALAPPDATA%\Itogo\profile. При удалении
 программы он сохраняется. В профиле и старой папке могут быть ключи
 и образцы голосов. Никому их не передавайте.
+
+--- English ---
+Unpack the Itogo folder where it will stay, then run Itogo.exe. The app follows
+your Windows language; you can change it in Settings, App. Windows may warn you
+about an unsigned file: More info, Run anyway.

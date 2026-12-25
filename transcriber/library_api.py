@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from fastapi import Body, HTTPException, Query, Response
 
+from . import i18n
 from . import index, series, share, vocab, voices, winshell
 from .atomic import lock_for, write_text
 from .privacy import CloudBlocked
@@ -151,7 +152,31 @@ def register(app, state):
 
     @app.get("/api/quotas")
     def quotas():
-        return {"quotas": quota_rows(state.cfg), "providers": quota_providers(state.cfg)}
+        return {"quotas": i18n.deep(quota_rows(state.cfg), ("label",)), "providers": quota_providers(state.cfg)}
+
+    @app.get("/api/home")
+    def home():
+        """Последние решения с цифрами, не больше двух из одного созвона."""
+        from .figures import extract
+
+        agreed, project = [], ""
+        for e in index.list_entries(root)[:30]:
+            path = resolve_entry(root, e["rel"])
+            try:
+                text = path.read_text(encoding="utf-8") if path else ""
+            except (OSError, ValueError):
+                continue
+            if parse_frontmatter(text).get("private") == "true":
+                continue                         # главную видно при показе экрана, а пример вопроса уходит в облако
+            project = project or e["project"]
+            lines = dict(share.collect(text, ["Решения"])["sections"]).get("Решения") or []
+            found = [(line, [f["figure"] for f in extract([("", "", line)])]) for line in lines]
+            found.sort(key=lambda x: not x[1])       # сначала цены, сроки и проценты
+            agreed += [{"rel": e["rel"], "title": e["title"], "date": e["date"], "line": line, "figures": figures}
+                       for line, figures in found[:2]]
+            if len(agreed) >= 6:
+                break
+        return {"agreed": agreed[:6], "project": project}
 
     @app.get("/api/overview")
     def overview():
@@ -288,6 +313,7 @@ def register(app, state):
         for chain in found:
             for step in chain["steps"]:
                 path = resolve_entry(root, step["rel"])
+                step["changes"] = i18n.deep(step["changes"], ("name",))
                 try:
                     step["source"] = path and agreements.source(path.read_text(encoding="utf-8"), step["what"])
                 except OSError:

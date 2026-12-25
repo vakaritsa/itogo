@@ -27,6 +27,7 @@ class AppState:
         self.watcher = watcher            # MeetingWatcher или None
         self.detect_fn = detect_fn        # () -> название созвона или None
         self.on_open_journal = None       # ставит супервизор: открыть окно журнала
+        self.on_language = None           # обновить меню в трее
         self.on_quit = None               # закрыть программу, как из меню
         self.on_open_live = None          # открыть окно живого перевода
         self.live = None                  # LiveTranslation, пока включён перевод

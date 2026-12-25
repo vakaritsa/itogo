@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Itogo")]
 [assembly: AssemblyProduct("Itogo")]
-[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyVersion("1.18.0.0")]
 
 static class Launcher
 {

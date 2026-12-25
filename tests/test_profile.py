@@ -28,7 +28,7 @@ def test_new_user(tmp_path):
     profile = tmp_path / "profile"
     config.migrate_profile(profile, [])
     assert profile.is_dir()
-    assert config.load_config(profile / "config.json") == config.Config()
+    assert config.load_config(profile / "config.json") == config.Config(ui_language="ru")
 
 
 def test_update_from_another_directory(tmp_path):
@@ -36,7 +36,7 @@ def test_update_from_another_directory(tmp_path):
     old.mkdir()
     journal = tmp_path / "Записи"
     journal.mkdir()
-    cfg = config.Config(groq_api_key="test", deepgram_api_key="test2", hf_token="test3")
+    cfg = config.Config(ui_language="ru", groq_api_key="test", deepgram_api_key="test2", hf_token="test3")
     cfg.always_on.output_dir = str(journal)
     config.save_config(cfg, old / "config.json")
     for name in ("voices.json", "dictionary.json", "series.json"):
@@ -73,4 +73,4 @@ def test_fresh_profile_and_legacy_dictionary(tmp_path):
     profile = tmp_path / "profile"
     config.migrate_profile(profile, [old])
     assert (profile / "dictionary.json").is_file()
-    assert config.load_config(profile / "config.json") == config.Config()
+    assert config.load_config(profile / "config.json") == config.Config(ui_language="ru")

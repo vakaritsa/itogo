@@ -7,6 +7,8 @@ Itogo: «I need to go» без «need» — I to go — Itogo. Протокол 
 вторая дорожка поднимается и краснеет.
 """
 NAME = "Itogo"
+# Страница владельца в CloudTips, https://pay.cloudtips.ru/p/… Пусто — кнопки «Поддержать» нет.
+SUPPORT_URL = ""
 
 MARK_SIZE = (134, 148)
 # x, y, ширина, высота, цвет

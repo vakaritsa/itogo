@@ -1,6 +1,14 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const MARK = $('mark-tpl').innerHTML;
+// Имена частей в файле встречи одни при любом языке окна, поэтому записаны кодами: переводчик их не тронет.
+const YOU = '\u0412\u044b', TALK = '\u0420\u0430\u0437\u0433\u043e\u0432\u043e\u0440', SUMMARY = '\u041a\u0440\u0430\u0442\u043a\u043e', DECISIONS = '\u0420\u0435\u0448\u0435\u043d\u0438\u044f', UNNAMED = /^\u0421\u043f\u0438\u043a\u0435\u0440 \d+$/;
+const EN = document.documentElement.lang === 'en';
+const LABELS = { [YOU]: 'You', [TALK]: 'Conversation', [SUMMARY]: 'Summary', [DECISIONS]: 'Decisions', '\u041d\u0430\u0437\u0432\u0430\u043d\u0438\u0435': 'Title', '\u0417\u0430\u0434\u0430\u0447\u0438': 'Tasks', '\u0423\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u0438': 'Participants',
+  '\u0421\u043e\u0431\u0435\u0441\u0435\u0434\u043d\u0438\u043a': 'Other side', '\u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442': 'Yandex Telemost', '\u0411\u0438\u0442\u0440\u0438\u043a\u044124': 'Bitrix24', '\u041a\u043e\u043d\u0442\u0443\u0440.\u0422\u043e\u043b\u043a': 'Kontur.Talk' };
+const label = (t) => !EN || t == null ? t : LABELS[t] || String(t).replace(/^(\*\*)?\u0412\u044b(\*\*)? — /, '$1You$2 — ').replace(/\u0421\u043f\u0438\u043a\u0435\u0440 (\d+)/g, 'Speaker $1').replace(/\(\u0434\u043e: /g, '(due: ');
+const say = (t) => esc(label(t));
+const dot = (n) => EN ? String(n) : String(n).replace('.', ',');
 const icon = (n) => `<svg class="i"><use href="#i-${n}"/></svg>`;
 const calm = matchMedia('(prefers-reduced-motion:reduce)');
 const clock = (sec) => {
@@ -107,18 +115,26 @@ function renderStatus(s) {
   mode = on ? 'recording' : busy ? 'work' : 'idle';
   document.body.dataset.s = mode;
   $('rec').hidden = on; $('live').hidden = !on;
+  $('rail-rec').hidden = on; $('rail-live').hidden = !on;
   if (on) {
     $('skip-stt').dataset.session = r.session || '';
-    $('live-what').textContent = (held ? 'Пауза: ' : 'Идёт запись: ') + (r.source_app || (r.kind === 'mic' ? 'микрофон' : 'встреча'));
+    $('live-what').textContent = (held ? 'Пауза: ' : 'Идёт запись: ') + (label(r.source_app) || (r.kind === 'mic' ? 'микрофон' : 'встреча'));
     $('pause').textContent = held ? 'Продолжить' : 'Пауза';
     $('pause').dataset.act = held ? 'record/resume' : 'record/pause';
-    $('live-clock').textContent = clock(r.elapsed || 0);
+    $('live-clock').textContent = $('rail-clock').textContent = clock(r.elapsed || 0);
+    $('rail-pause').textContent = held ? '▶' : '❚❚';
+    $('rail-pause').title = $('rail-pause').ariaLabel = held ? 'Продолжить' : 'Пауза';
     $('lv-mic').style.scale = `${r.level_mic || 0} 1`;
     $('lv-sys').style.scale = `${r.level_sys || 0} 1`;
     $('lv-sys-l').hidden = $('lv-sys-b').hidden = r.kind === 'mic';
   }
   const warning = r.audio_warning || (r.device_error ? 'Нет звука: ' + r.device_error : '');
   if ($('notice').textContent !== warning) $('notice').textContent = warning;
+  // список свёрнут: беда со звуком и очередь с отменой остаются на виду
+  $('rail-note').hidden = !warning && !intake.length;
+  $('rail-note').textContent = warning ? '!' : intake.length;
+  $('rail-note').title = $('rail-note').ariaLabel = warning || 'Очередь: развернуть список';
+  $('rail-note').classList.toggle('bad', !!warning);
 }
 document.querySelectorAll('[data-kind]').forEach(b => b.onclick = async () => {
   try {
@@ -131,23 +147,101 @@ $('pause').onclick = () => api($('pause').dataset.act || 'record/pause').then(ti
 $('skip-stt').onclick = () => api('record/cancel', { name: $('skip-stt').dataset.session })
   .then(() => { toast('Аудио оставлено в очереди без расшифровки'); tick(); }, fail);
 $('stop').onclick = () => api('record/stop').then(() => { toast('Запись в очереди. До отправки есть 15 секунд для отмены'); tick(); }, fail);
+$('rail-pause').onclick = () => $('pause').click();
+$('rail-stop').onclick = () => $('stop').click();
+
+/* ширина левого блока: мышью, стрелками, двойной щелчок — обычная */
+const SIDE = { min: 270, max: 640, usual: 306 };
+let sideW = parseInt(document.body.style.getPropertyValue('--side-w')) || SIDE.usual, sideTimer;
+function setSide(w, keep = true) {
+  sideW = Math.round(Math.min(SIDE.max, Math.max(SIDE.min, w)));
+  // странице справа всегда остаётся место, даже если окно сузили
+  document.body.style.setProperty('--side-w', `min(${sideW}px, max(${SIDE.min}px, 100vw - 420px))`);
+  $('grip').setAttribute('aria-valuenow', sideW);
+  if (!keep) return;
+  clearTimeout(sideTimer); sideTimer = setTimeout(() => api('settings', { side_width: sideW }).catch(() => {}), 400);
+}
+setSide(sideW, false);
+const folded = () => document.body.classList.contains('folded');
+const OPEN_AT = 190;                                // полоску вытянули правее — список раскрылся
+function setFold(on, keep = true) {
+  document.body.classList.toggle('folded', on); railMenu(false); updateLogHeight();
+  if (keep) api('settings', { side_folded: on }).catch(() => {});
+}
+function railMenu(on) { $('rail-menu').hidden = !on; $('rail-rec').setAttribute('aria-expanded', on); }
+$('rail-rec').onclick = (e) => { e.stopPropagation(); railMenu($('rail-menu').hidden); };
+document.addEventListener('click', () => railMenu(false));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('rail-menu').hidden) { railMenu(false); $('rail-rec').focus(); } });
+const shownSide = () => $('grip').getBoundingClientRect().left + 1;     // в узком окне уже, чем выбрано
+$('grip').onpointerdown = (e) => {
+  if (e.button) return;
+  const from = e.clientX, was = shownSide(), before = folded(), width = sideW;
+  let moved = false;
+  $('grip').setPointerCapture(e.pointerId); document.body.classList.add('sizing');
+  $('grip').onpointermove = (m) => {
+    if (!(moved ||= Math.abs(m.clientX - from) > 2)) return;
+    const w = was + m.clientX - from;
+    if (before && folded() !== w < OPEN_AT) setFold(w < OPEN_AT, false);      // открытый список сворачивает только кнопка
+    if (!folded()) setSide(w, false);
+  };
+  $('grip').onlostpointercapture = () => {
+    $('grip').onpointermove = $('grip').onlostpointercapture = null; document.body.classList.remove('sizing');
+    if (!moved) return;
+    if (folded()) setSide(width, false); else setSide(sideW);      // не дотянули — прежняя ширина ждёт
+    if (folded() !== before) setFold(folded());
+  };
+};
+$('grip').ondblclick = () => folded() ? setFold(false) : setSide(SIDE.usual);
+$('grip').onkeydown = (e) => {
+  const step = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
+  if (!step && e.key !== 'Home') return;
+  e.preventDefault();
+  if (folded()) { if (step !== -16) setFold(false); }
+  else setSide(step ? shownSide() + step : SIDE.usual);
+};
+function fold(on) { setFold(on); $(on ? 'unfold' : 'fold').focus({ preventScroll: true }); }
+$('fold').onclick = () => fold(true);
+$('unfold').onclick = $('rail-note').onclick = () => fold(false);
 function ways(on) { $('ways-menu').hidden = !on; $('ways').setAttribute('aria-expanded', on); }
 $('ways').onclick = (e) => { e.stopPropagation(); ways($('ways-menu').hidden); };
 $('folder').onclick = () => api('open_folder').catch(fail);
-$('import').onclick = () => $('import-file').click();
-$('import-file').onchange = async () => {
-  const input = $('import-file'), file = input.files[0];
-  if (!file) return;
-  $('import').disabled = true; toast('Загружаю «' + file.name + '»…');
-  try {
-    const form = new FormData();
-    form.append('private', (await api('settings', null, 'GET')).privacy_mode); form.append('file', file);
-    const r = await fetch('/api/import', { method: 'POST', body: form });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.detail || ('Ошибка ' + r.status));
-    toast('«' + file.name + '» в очереди на расшифровку'); tick();
-  } catch (e) { fail(e); } finally { $('import').disabled = false; input.value = ''; }
+const pickFile = () => $('import-file').click();
+$('import').onclick = pickFile;
+$('import-file').onchange = () => {
+  const files = [...$('import-file').files];
+  $('import-file').value = ''; importFiles(files);
 };
+let importing = false;
+async function importFiles(files) {
+  if (!files.length) return;
+  if (importing) { toast('Подождите, ещё загружаются прошлые файлы', true); return; }
+  importing = true;
+  const bad = [];
+  let good = 0;
+  try {
+    const { privacy_mode } = await api('settings', null, 'GET');
+    for (const [i, file] of files.entries()) {
+      toast(files.length > 1 ? `Загружаю ${i + 1} из ${files.length}: «${file.name}»…` : `Загружаю «${file.name}»…`);
+      try {
+        const form = new FormData();
+        form.append('private', privacy_mode); form.append('file', file);
+        const r = await fetch('/api/import', { method: 'POST', body: form });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.detail || ('Ошибка ' + r.status));
+        good++; tick();
+      } catch (e) { bad.push(e.message); }
+    }
+    if (bad.length) toast(bad.length === 1 ? bad[0] : `Не загрузилось файлов: ${bad.length}. ${bad[0]}`, true);
+    else toast(good === 1 ? `«${files[0].name}» в очереди на расшифровку` : `В очереди на расшифровку файлов: ${good}`);
+  } catch (e) { fail(e); } finally { importing = false; }
+}
+// файл можно бросить в любое место окна
+const hasFiles = (e) => [...e.dataTransfer?.types || []].includes('Files');
+const dropOn = (on) => { $('drop-here').hidden = !on; };
+addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); dropOn(true); } });
+addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) dropOn(false); });
+addEventListener('drop', (e) => { if (hasFiles(e)) { e.preventDefault(); dropOn(false); importFiles([...e.dataTransfer.files]); } });
 
 /* ---------- очередь ---------- */
 let lastQueue = '';
@@ -197,7 +291,7 @@ function renderEntries() {
     day = d;
     return `${head}<button class="entry ${e.title ? '' : 'plain'}" data-rel="${esc(e.rel)}" aria-current="${e.rel === selected}">
       <b>${esc(nameOf(e))}</b>${e.topic ? `<small>${esc(e.topic)}</small>` : ''}
-      <small>${esc([e.source_app, (e.date || '').slice(11), durText(e.duration), e.project].filter(Boolean).join(', '))}</small>
+      <small>${esc([label(e.source_app), (e.date || '').slice(11), durText(e.duration), e.project].filter(Boolean).join(', '))}</small>
       ${q && e.match ? `<small class="match">${esc(e.match)}</small>` : ''}</button>`;
   }).join('') || `<div class="none">${empty}</div>`;
   $('entries').querySelectorAll('.entry').forEach(b => b.onclick = () => openEntry(b.dataset.rel));
@@ -245,7 +339,7 @@ function parseMd(text) {
   body.split('\n').forEach(l => {
     const m = l.match(/^\*\*(.+?)\*\* \(([\d:]+)\)\s*$/), h = l.match(/^## (.+)$/);
     if (m) { cur = { who: m[1], ts: m[2], at: toSec(m[2]), text: '' }; turns.push(cur); }
-    else if (h && !cur) { sec = h[1] === 'Разговор' ? null : { title: h[1], items: [] }; if (sec) digest.push(sec); }
+    else if (h && !cur) { sec = h[1] === TALK ? null : { title: h[1], items: [] }; if (sec) digest.push(sec); }
     else if (sec && !cur && l.startsWith('- ')) {
       const t = l.match(/^- \[([ x])\] (.*)$/);
       sec.items.push(t ? { text: t[2], done: t[1] === 'x', task: task++ } : { text: l.slice(2) });
@@ -273,7 +367,7 @@ function logHtml(turns, people, total) {
   }).join('');
   return `<div class="log" id="log"><div class="lanes" style="--n:${people.length}">
     ${people.map((p, i) => `<button class="lane-name" data-who="${esc(p)}" style="grid-row:${i + 1}"
-      title="${esc(p)}: нажмите, чтобы подписать">${esc(p)}</button>`).join('')}
+      title="${say(p)}: нажмите, чтобы подписать">${say(p)}</button>`).join('')}
     <div class="plot" id="plot" title="Перейти к этому месту разговора">
       <svg viewBox="0 0 ${W} ${people.length * H}" preserveAspectRatio="none" aria-hidden="true"><g>${grid}</g><g class="ink">${ink}</g></svg>
       <i class="cursor" id="cursor" style="left:0"></i></div>
@@ -287,10 +381,10 @@ function logHtml(turns, people, total) {
 
 /* ---------- встреча ---------- */
 const rawRel = (rel) => rel.replace(/([^/]+)$/, '_raw/$1');
-const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+const inline = (t) => say(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
 let showRaw = false, aiState = { working: [], errors: {} }, ask = 0;
 function setPressedView(id) {
-  ['gear', 'dict-btn', 'overview-btn', 'brief-btn', 'ask-btn', 'history-btn'].forEach(btn => $(btn).setAttribute('aria-pressed', btn === id));
+  ['home-btn', 'gear', 'dict-btn', 'overview-btn', 'brief-btn', 'ask-btn', 'history-btn'].forEach(btn => $(btn).setAttribute('aria-pressed', btn === id));
 }
 const taskIdentity = (key, text) => key ? ` data-task-key="${esc(key)}"` : ` data-task-text="${esc(text)}"`;
 function wireTasks(container, rel, saved) {
@@ -303,9 +397,22 @@ function wireTasks(container, rel, saved) {
   });
 }
 
+const PARTS = [['sum', 'Итоги'], ['talk', 'Разговор']];
+let part = 'sum';                                   // открытая вкладка встречи
+function showPart(id) {
+  if (!$('sheet').querySelector('section.sum')) return;       // итогов нет — виден только разговор
+  part = id;
+  $('sheet').querySelector('section.sum').hidden = id !== 'sum';
+  $('sheet').querySelector('.talk').hidden = id !== 'talk';
+  $('sheet').querySelectorAll('.tabs [data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === id));
+  if (id === 'sum') stopPlayback();
+  updateLogHeight();
+}
 async function openEntry(rel, opts = {}) {
   const fresh = rel !== selected || opts.auto, top = fresh ? 0 : $('sheet').scrollTop;
-  if (fresh) showRaw = false;
+  if (fresh) { showRaw = false; part = 'sum'; }
+  if (opts.at) part = 'talk';
+  if (opts.task !== undefined) part = 'sum';
   if (opts.raw !== undefined) showRaw = opts.raw;
   if (opts.task !== undefined) showRaw = false;
   selected = rel;
@@ -335,13 +442,16 @@ async function openEntry(rel, opts = {}) {
     return `<li class="task-place"><label><input type="checkbox" data-task="${i.task}"${taskIdentity(key, i.text)}
       ${i.done ? 'checked' : ''}><span>${inline(i.text)}</span></label></li>`;
   };
+  // «Кратко» во всю ширину, остальные блоки парами; оставшийся без пары тоже во всю ширину
+  const lead = sum[0]?.title === SUMMARY ? 1 : 0;
+  const wide = (d, i) => i < lead || (i === sum.length - 1 && (sum.length - lead) % 2 === 1);
   const projects = [...new Set(entries.map(e => e.project).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
   const timestamp = (t) => entry.audio === false ? `<time>${esc(t.ts)}</time>`
     : `<button class="turn-play" type="button" data-listen="${t.at}" aria-label="Послушать с ${esc(t.ts)}">${icon('play')}<time>${esc(t.ts)}</time></button>`;
 
   $('sheet').innerHTML = `<div class="wrap"><button class="btn back" id="back">К списку</button>
     <div class="head"><div><h1><button id="title" title="Переименовать">${esc(nameOf(entry.rel ? entry : fm))}</button></h1>
-      ${fm.topic ? `<div class="meta">${esc(fm.topic)}</div>` : ''}<div class="meta">${esc([fm.source_app, `${dayText(fm.date)} ${(fm.date || '').slice(11)}`, durText(fm.duration)].filter(Boolean).join(', '))}</div>
+      ${fm.topic ? `<div class="meta">${esc(fm.topic)}</div>` : ''}<div class="meta">${esc([label(fm.source_app), `${dayText(fm.date)} ${(fm.date || '').slice(11)}`, durText(fm.duration)].filter(Boolean).join(', '))}</div>
       <button class="chip-btn" id="project-chip" type="button" aria-expanded="false">${icon('folder')}<span>${esc(entry.project ?? fm.project ?? '') || 'Добавить в проект'}</span></button>
       <form class="project" id="project-form" hidden><input class="field" id="project-name" aria-label="Проект" list="project-list" value="${esc(entry.project ?? fm.project)}" placeholder="Название проекта" autocomplete="off">
       <datalist id="project-list">${projects.map(project => `<option value="${esc(project)}">`).join('')}</datalist>
@@ -353,13 +463,14 @@ async function openEntry(rel, opts = {}) {
           ${entry.raw ? `<button id="a-raw">${showRaw ? 'Показать обработанный текст' : 'Показать исходный текст'}</button>` : ''}
           <button id="a-open">Открыть файл</button><button id="a-reveal">Показать в папке</button>
           <button class="del" id="a-del">Удалить</button></div></div></div>
-    ${note}${known ? `<div class="say">Узнал по голосу: ${esc(known)}. Если ошибся, нажмите на имя в ленте.</div>` : ''}
-    <div id="doubts"></div><div class="clarify"><div id="ppl"></div><div id="series"></div></div>${turns.length ? logHtml(turns, people, total) : ''}
-    <div class="cols ${sum.length ? 'two' : ''}">
-      ${sum.length ? `<section class="sum">${sum.map(d => `<h2>${esc(d.title)}</h2><ul>${d.items.map(item).join('')}</ul>`).join('')}<div class="more"><div id="figures"></div><div id="series-comparison"></div></div></section>` : ''}
-      <section class="talk"><div class="talk-top"><h2>Разговор</h2>${turns.some(t => /[A-Za-z]{2,}[^А-Яа-яЁё]{20,}/.test(t.text)) ? `<button class="quiet" id="a-tr">${icon('lang')}<span>Перевести английские реплики</span></button>` : ''}</div>${sum.length ? '' : '<div class="more"><div id="figures"></div><div id="series-comparison"></div></div>'}${turns.length && entry.audio === false ? '<p class="d audio-missing">Аудио недоступно</p>' : ''}
+    ${note}${known ? `<div class="say">Узнал по голосу: ${esc(known)}. Если ошибся, нажмите на имя вверху «Разговора».</div>` : ''}
+    <div id="doubts"></div><div class="clarify"><div id="ppl"></div><div id="series"></div></div>
+    ${sum.length ? tabs('Часть встречи', PARTS, part) : ''}
+    <div class="cols">
+      ${sum.length ? `<section class="sum"><div class="digest">${sum.map((d, i) => `<div class="${wide(d, i) ? 'wide' : ''}"><h2>${say(d.title)}</h2><ul>${d.items.map(item).join('')}</ul></div>`).join('')}</div><div class="more"><div id="figures"></div><div id="series-comparison"></div></div></section>` : ''}
+      <section class="talk">${turns.length ? logHtml(turns, people, total) : ''}<div class="talk-top"><h2 ${sum.length ? 'hidden' : ''}>Разговор</h2>${turns.some(t => !EN && /[A-Za-z]{2,}[^\u0400-\u04ff]{20,}/.test(t.text)) ? `<button class="quiet" id="a-tr">${icon('lang')}<span>Перевести английские реплики</span></button>` : ''}</div>${sum.length ? '' : '<div class="more"><div id="figures"></div><div id="series-comparison"></div></div>'}${turns.length && entry.audio === false ? '<p class="d audio-missing">Аудио недоступно</p>' : ''}
       ${turns.map(t => `<div class="turn">
-        <div class="who" style="--c:${lane(people.indexOf(t.who))}"><i></i>${esc(t.who)} ${timestamp(t)}</div><p>${esc(t.text)}</p></div>`).join('')
+        <div class="who" style="--c:${lane(people.indexOf(t.who))}"><i></i>${say(t.who)} ${timestamp(t)}</div><p>${esc(t.text)}</p></div>`).join('')
         || '<p>Речь не распознана: на записи тишина или неразборчивый шум.</p>'}</section></div>
     ${turns.length && !showRaw && fm.private !== 'true' ? `<div class="ask-here" id="ask-here"><div id="here-out" aria-live="polite"></div>
       <form><input class="field" id="here-q" maxlength="300" autocomplete="off" aria-label="Вопрос об этой встрече" placeholder="Спросить об этой встрече"><button class="btn" id="here-go">Спросить</button></form></div>` : ''}</div>`;
@@ -368,9 +479,15 @@ async function openEntry(rel, opts = {}) {
     wireLog(turns, total, fresh);
     wirePlayback(rel);
   }
+  showPart(part);
+  $('sheet').querySelectorAll('.tabs [data-tab]').forEach(b => b.onclick = () => {
+    const bar = b.parentNode, above = bar.getBoundingClientRect().top - $('sheet').getBoundingClientRect().top;
+    showPart(b.dataset.tab);
+    if (above < 0) bar.scrollIntoView({ block: 'start' });
+  });
   $('sheet').scrollTop = top;
   wireAskHere(rel, turns);
-  if (!showRaw && !working && people.some(p => /^Спикер \d+$/.test(p))) whoSpoke(rel, people, mine);
+  if (!showRaw && !working && people.some(p => UNNAMED.test(p))) whoSpoke(rel, people, mine);
   if (!showRaw && turns.length) showFigures(rel, mine);
   if (!showRaw) {
     seriesAsk(rel, mine);
@@ -413,7 +530,7 @@ async function openEntry(rel, opts = {}) {
     armed(e.currentTarget, 'Точно? Уйдёт в Корзину', async () => {
       try {
         await api('transcript/delete', { rel });
-        selected = null; document.body.classList.remove('reading');
+        selected = null; document.body.classList.remove('reading'); setPressedView();
         blank('Запись в Корзине', 'Её можно восстановить оттуда, если передумаете.'); loadEntries(true);
       } catch (err) { fail(err); }
     });
@@ -425,9 +542,9 @@ async function openEntry(rel, opts = {}) {
   document.querySelectorAll('.lane-name').forEach(b => b.onclick = () => {
     const old = b.dataset.who;
     if (showRaw) { toast('Имена меняются в обработанном тексте'); return; }
-    edit(b, /^(Вы|Спикер \d+)$/.test(old) ? '' : old, old, async (v) => {
+    edit(b, old === YOU || UNNAMED.test(old) ? '' : old, label(old), async (v) => {
       await api('transcript/rename_speaker', { rel, old, new: v });
-      toast(`«${old}» теперь «${v}»`); await loadEntries(true);
+      toast(`«${label(old)}» теперь «${v}»`); await loadEntries(true);
     });
   });
   wireTasks($('sheet'), rel);
@@ -457,13 +574,14 @@ function wireAskHere(rel, turns) {
     const lead = r.answer ? `<p class="answer">${esc(r.answer)}</p>${r.check ? '<p class="err">В ответе есть число, которого нет в отрывках. Проверьте по разговору.</p>' : ''}`
       : `<p class="d">${r.failed ? 'Groq не ответил или лимит на сегодня исчерпан.' : r.cloud ? 'Прямого ответа в этой встрече нет.' : 'ИИ-обработка выключена или нет ключа Groq.'} ${r.sources.length ? 'Ближе всего к вопросу:' : 'Похожих мест тоже не нашлось.'}</p>`;
     out.innerHTML = `<button class="nav square here-x" type="button" aria-label="Убрать ответ">${icon('close')}</button>${lead}
-      <ul>${r.sources.slice(0, 4).map((s, i) => `<li><button class="text-btn" type="button" data-i="${i}">${esc([s.who, s.at].filter(Boolean).join(', '))}</button> ${esc(s.text.length > 160 ? s.text.slice(0, 160) + '…' : s.text)}</li>`).join('')}</ul>
+      <ul>${r.sources.slice(0, 4).map((s, i) => `<li><button class="text-btn" type="button" data-i="${i}">${esc([label(s.who), s.at].filter(Boolean).join(', '))}</button> ${esc(s.text.length > 160 ? s.text.slice(0, 160) + '…' : s.text)}</li>`).join('')}</ul>
       ${r.answer ? '<p class="d">Ответ написал ИИ. Сверьте его с цитатами.</p>' : ''}`;
     out.querySelector('.here-x').onclick = () => { state.r = null; draw(); $('here-q').focus(); };
     out.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
       const s = r.sources[+b.dataset.i], n = s.at ? turns.findIndex(t => t.ts === s.at && t.who === s.who) : -1;
       const place = n >= 0 ? $('sheet').querySelectorAll('.talk .turn')[n] : $('sheet').querySelector('.sum');
       if (!place) return;
+      showPart(n >= 0 ? 'talk' : 'sum');
       place.scrollIntoView({ block: n >= 0 ? 'center' : 'start', behavior: calm.matches ? 'auto' : 'smooth' });
       place.classList.remove('hit'); void place.offsetWidth; place.classList.add('hit');
     });
@@ -511,7 +629,7 @@ async function seriesAsk(rel, mine) {
   if (mine !== ask || !s || !$('series')) return;
   const who = s.people.length > 1 ? s.people.slice(0, -1).join(', ') + ' и ' + s.people.slice(-1) : s.people[0];
   $('series').innerHTML = `<details class="ppl"><summary><b>Это регулярный созвон?</b> <span class="d">${esc(who)}, уже ${s.count}-й раз</span></summary>
-    <p>Вы созваниваетесь ${esc(s.days)} около ${esc(s.time)}: ${esc(who)}. Уже ${s.count} раз${s.count % 10 >= 2 && s.count % 10 <= 4 && (s.count < 10 || s.count > 20) ? 'а' : ''}.
+    <p>Вы созваниваетесь ${esc(s.days)} около ${esc(s.time)}: ${esc(who)}. Уже ${s.count} раз${!EN && s.count % 10 >= 2 && s.count % 10 <= 4 && (s.count < 10 || s.count > 20) ? '\u0430' : ''}.
       Как назвать эти встречи? Название получат и прошлые, и следующие.</p>
     <form><input class="field" value="Планёрка" aria-label="Название регулярного созвона"><button class="btn main">Назвать</button>
       <button class="btn" type="button" id="series-no">Не повторяется</button></form></details>`;
@@ -522,7 +640,7 @@ async function seriesAsk(rel, mine) {
     if (!name) return;
     try {
       const res = await api('series', { rel, name });
-      toast(`«${name}»: ${res.count} встреч${res.count === 1 ? 'а' : res.count < 5 ? 'и' : ''}`);
+      toast(`«${name}»: ${res.count} встреч${EN ? '' : res.count === 1 ? '\u0430' : res.count < 5 ? '\u0438' : ''}`);
       selected = res.rel; await loadEntries(true); openEntry(res.rel);
     } catch (err) { fail(err); }
   };
@@ -589,10 +707,10 @@ async function whoSpoke(rel, people, mine) {
   const r = await api('transcript/people?rel=' + encodeURIComponent(rel), null, 'GET').catch(() => null);
   if (mine !== ask || !r || !r.people.length || !$('ppl')) return;
   $('ppl').innerHTML = `<details class="ppl" open><summary><b>Кто говорил?</b> <span class="d">Подпишите голоса, и имена появятся во всей встрече</span></summary>
-    ${r.people.map(p => `<form data-who="${esc(p.who)}"><span class="who" style="--c:${lane(people.indexOf(p.who))}"><i></i>${esc(p.who)}</span>
-      ${p.sample ? `<button class="btn square" type="button" data-play aria-label="Послушать: ${esc(p.who)}" title="Послушать голос">${icon('play')}</button>` : ''}
+    ${r.people.map(p => `<form data-who="${esc(p.who)}"><span class="who" style="--c:${lane(people.indexOf(p.who))}"><i></i>${say(p.who)}</span>
+      ${p.sample ? `<button class="btn square" type="button" data-play aria-label="Послушать: ${say(p.who)}" title="Послушать голос">${icon('play')}</button>` : ''}
       ${p.guess ? `<button class="btn main" type="button" data-guess="${esc(p.guess)}" title="${p.how === 'voice' ? 'Узнал по голосу' : 'Так к нему обращались в разговоре'}">Это ${esc(p.guess)}</button>` : ''}
-      <input class="field" list="known" placeholder="${p.guess ? 'Другое имя' : 'Имя'}" aria-label="Имя: ${esc(p.who)}"><button class="btn">Подписать</button></form>`).join('')}
+      <input class="field" list="known" placeholder="${p.guess ? 'Другое имя' : 'Имя'}" aria-label="Имя: ${say(p.who)}"><button class="btn">Подписать</button></form>`).join('')}
     <datalist id="known">${r.known.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
     ${r.voice ? '<p class="d">Подпишите один раз, и на следующих встречах я предложу имя по голосу.</p>' : ''}</details>`;
   updateLogHeight();
@@ -602,7 +720,7 @@ async function whoSpoke(rel, people, mine) {
   $('ppl').querySelectorAll('form').forEach(f => {
     const old = f.dataset.who, name = async (v) => {
       if (!v) return;
-      try { await api('transcript/rename_speaker', { rel, old, new: v }); toast(`«${old}» теперь «${v}»`); await loadEntries(true); if (selected === rel) openEntry(rel); }
+      try { await api('transcript/rename_speaker', { rel, old, new: v }); toast(`«${label(old)}» теперь «${v}»`); await loadEntries(true); if (selected === rel) openEntry(rel); }
       catch (e) { fail(e); }
     };
     f.onsubmit = (e) => { e.preventDefault(); name(f.querySelector('input').value.trim()); };
@@ -668,7 +786,7 @@ function wireLog(turns, total, fresh) {
     els[i].classList.remove('hit'); void els[i].offsetWidth; els[i].classList.add('hit');
   };
   sheet.onscroll = () => {
-    if (Date.now() < hold) return;
+    if (Date.now() < hold || !$('log')?.offsetHeight) return;
     const line = $('log').getBoundingClientRect().bottom + 20;
     put(turns[Math.max(0, els.findIndex(el => el.getBoundingClientRect().bottom > line))].at);
   };
@@ -699,7 +817,7 @@ function shareWarn(list) {
   box.innerHTML = `<div class="say${hide && !title ? '' : ' bad'}"><b>${hide && lines ? `Убрано строк: ${lines}.` : 'Проверьте перед отправкой наружу.'}</b>
     ${title ? 'Внутреннее слово есть в названии встречи, оно останется.' : hide ? 'Остальное всё равно просмотрите.' : 'Похоже на внутреннее: закупка, маржа, пароли или ваши слова.'}
     ${lines ? `<label><input type="checkbox" id="share-hide" ${hide ? 'checked' : ''}> Убрать эти строки</label>` : ''}
-    <details ${open ? 'open' : ''}><summary>Показать: ${list.length}</summary><ul>${list.map(w => `<li><b>${esc(w.word)}</b> · ${esc(w.section)}: ${esc(w.line)}</li>`).join('')}</ul></details></div>`;
+    <details ${open ? 'open' : ''}><summary>Показать: ${list.length}</summary><ul>${list.map(w => `<li><b>${esc(w.word)}</b> · ${say(w.section)}: ${esc(w.line)}</li>`).join('')}</ul></details></div>`;
   if ($('share-hide')) $('share-hide').onchange = preview;
 }
 // берём свежий текст: галочку могли поменять за миг до копирования
@@ -707,9 +825,9 @@ const copyText = () => shareDo('text').then(r => navigator.clipboard.writeText(r
 const shared = (msg) => { if (msg) toast(msg); $('share').close(); };
 function openShare(rel, have) {
   shareRel = rel;
-  $('parts').innerHTML = [...have, 'Разговор'].map(p => `<label><input type="checkbox" value="${esc(p)}"
-    ${p !== 'Разговор' || !have.length || shareTalk ? 'checked' : ''}>${p === 'Разговор' ? 'Весь разговор' : esc(p)}</label>`).join('');
-  $('parts').onchange = () => { if (have.length) shareTalk = chosen().includes('Разговор'); preview(); }; $('share-warn').innerHTML = ''; $('share-text').value = '';
+  $('parts').innerHTML = [...have, TALK].map(p => `<label><input type="checkbox" value="${esc(p)}"
+    ${p !== TALK || !have.length || shareTalk ? 'checked' : ''}>${p === TALK ? 'Весь разговор' : say(p)}</label>`).join('');
+  $('parts').onchange = () => { if (have.length) shareTalk = chosen().includes(TALK); preview(); }; $('share-warn').innerHTML = ''; $('share-text').value = '';
   preview(); $('share').showModal();
 }
 $('share-x').onclick = () => $('share').close();
@@ -821,7 +939,7 @@ async function openOverview() {
       ${archived ? `<label><input id="task-archived" type="checkbox"> Показать убранные: ${archived}</label>` : ''}
       <small id="task-count" role="status"></small></div>`;
   const now = new Date(), today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
-  const kinds = (t) => { const mine = t.who === 'Вы'; return [mine && 'mine', mine && t.date.startsWith(today) && 'today', (!t.who || !t.due) && 'vague'].filter(Boolean).join(' '); };
+  const kinds = (t) => { const mine = t.who === YOU; return [mine && 'mine', mine && t.date.startsWith(today) && 'today', (!t.who || !t.due) && 'vague'].filter(Boolean).join(' '); };
   const tasks = data.tasks.map(t => `<li data-project="${esc(t.project)}" ${t.archived ? 'data-archived' : ''} data-kind="${kinds(t)}"><label><input type="checkbox" data-task="${t.index}"${taskIdentity(t.key, t.text)} data-rel="${esc(t.rel)}"
     ${t.done ? 'checked' : ''}><span>${inline(t.text)}</span></label>
     <small><button class="text-btn" data-meeting="${esc(t.rel)}" data-index="${t.index}">${esc(t.title || 'Встреча без названия')}</button>
@@ -932,14 +1050,14 @@ async function showFigures(rel, mine) {
   if (mine !== ask || !box) return;
   const names = { money: 'Деньги', percent: 'Проценты', count: 'Количество', time: 'Сроки', size: 'Размеры' };
   const rows = (kind) => f.figures.filter(x => x.kind === kind).map(x =>
-    `<li><button class="text-btn" data-turn="${x.turn}">${esc(x.at)}</button> <b>${esc(x.who)}</b>: ${esc(x.before)}<mark>${esc(x.figure)}</mark>${esc(x.after)}</li>`).join('');
+    `<li><button class="text-btn" data-turn="${x.turn}">${esc(x.at)}</button> <b>${say(x.who)}</b>: ${esc(x.before)}<mark>${esc(x.figure)}</mark>${esc(x.after)}</li>`).join('');
   if ($('doubts') && f.doubts.length) $('doubts').innerHTML = `<details class="say bad"><summary><b>Проверьте числа в итогах: ${f.doubts.length}</b> <span>В разговоре их не нашлось</span></summary>
       <ul>${f.doubts.map(d => `<li>${d.numbers.map(esc).join(', ')} — «${esc(d.line)}»</li>`).join('')}</ul></details>`;
   box.innerHTML = (f.figures.length ? `<details class="figures"><summary>Цифры разговора: ${f.figures.length}</summary>${Object.keys(names).map(k => {
       const list = rows(k); return list ? `<h3>${names[k]}</h3><ul>${list}</ul>` : ''; }).join('')}</details>` : '');
   box.querySelectorAll('[data-turn]').forEach(b => b.onclick = () => {
     const turn = $('sheet').querySelectorAll('.talk .turn')[+b.dataset.turn];
-    if (turn) { turn.scrollIntoView({ block: 'center', behavior: 'smooth' }); turn.querySelector('.turn-play')?.focus({ preventScroll: true }); }
+    if (turn) { showPart('talk'); turn.scrollIntoView({ block: 'center', behavior: 'smooth' }); turn.querySelector('.turn-play')?.focus({ preventScroll: true }); }
   });
 }
 function markFigures(line, figures) {
@@ -962,7 +1080,7 @@ async function openBrief(project = '', person = '') {
     ${list.map(x => `<option value="${esc(x)}" ${x === now ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>`;
   const place = (t) => `<small><button class="text-btn" data-meeting="${esc(t.rel)}" ${t.index === undefined ? '' : `data-index="${t.index}"`}>${esc(t.title || 'Встреча без названия')}</button> · ${esc(dayText(t.date))}</small>`;
   const tasks = (title, list) => list.length ? `<h2>${title}</h2><ul class="sum">${list.map(t =>
-    `<li>${t.who && t.who !== 'Вы' ? `<b>${esc(t.who)}</b> — ` : ''}${esc(t.what)}${t.due ? ` <span class="d">(до: ${esc(t.due)})</span>` : ''} ${place(t)}</li>`).join('')}</ul>` : '';
+    `<li>${t.who && t.who !== YOU ? `<b>${say(t.who)}</b> — ` : ''}${esc(t.what)}${t.due ? ` <span class="d">(до: ${esc(t.due)})</span>` : ''} ${place(t)}</li>`).join('')}</ul>` : '';
   const points = (title, list) => list.length ? `<h3>${title}</h3><ul class="sum">${list.map(x => `<li>${inline(x)}</li>`).join('')}</ul>` : '';
   $('sheet').innerHTML = `<div class="wrap set brief"><button class="btn back" id="back">К списку</button><h1>Подготовка к созвону</h1>
     <p class="d">Последние решения и открытые поручения. Собирается на этом компьютере.</p>
@@ -974,7 +1092,7 @@ async function openBrief(project = '', person = '') {
         <p class="d">Из итогов, свежие сверху. Комплектации могут отличаться, сверяйте по встрече.</p>
         <ul>${b.terms.map(t => `<li>${markFigures(t.line, t.figures)} ${place(t)}</li>`).join('')}</ul>
         ${b.terms_more ? `<p class="d">Показаны последние ${b.terms.length}.</p>` : ''}</details>` : ''}
-      <h2>Последние встречи</h2>${b.meetings.map(m => `<section>${place(m)}${points('Решения', m.decisions)}${points('Кратко', m.summary)}</section>`).join('')}`}</div>`;
+      <h2>Последние встречи</h2>${b.meetings.map(m => `<section>${place(m)}${points(label(DECISIONS), m.decisions)}${points(label(SUMMARY), m.summary)}</section>`).join('')}`}</div>`;
   $('back').onclick = home;
   $('b-person').onchange = $('b-project').onchange = () => openBrief($('b-project').value, $('b-person').value);
   $('sheet').querySelectorAll('[data-meeting]').forEach(x => x.onclick = () => openEntry(x.dataset.meeting, x.dataset.index === undefined ? {} : { task: +x.dataset.index }));
@@ -1007,7 +1125,7 @@ function drawAsk() {
     ${r.answer ? `<p class="answer">${esc(r.answer)}</p><p class="d">Ответ написал ИИ. Сверьте его с цитатами, особенно «да» и «нет».</p>${r.check ? '<p class="err">В ответе есть число, которого нет в отрывках. Проверьте по встрече.</p>' : ''}` : `<p class="meta">${note}</p>`}
     <h2>${r.answer ? 'На чём основан ответ' : 'Подходящие места'}</h2>
     <ul class="found">${r.sources.map((s, i) => `<li><button class="text-btn" data-i="${i}">${esc(s.title || 'Встреча без названия')}</button> <span class="d">· ${esc(dayText(s.date))}${s.at ? ' · ' + esc(s.at) : ''}</span>
-      <div><b>${esc(s.who)}:</b> ${esc(s.text)}</div></li>`).join('')}</ul>
+      <div><b>${say(s.who)}:</b> ${esc(s.text)}</div></li>`).join('')}</ul>
     ${r.private ? `<p class="d">Приватных встреч пропущено: ${r.private}.</p>` : ''}`;
   box.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
     const s = r.sources[+b.dataset.i];
@@ -1025,12 +1143,12 @@ async function sendAsk(e) {
   if (run !== askRun) return;
   asked = { q, r, busy: 0 }; drawAsk();
 }
-$('ask-btn').onclick = () => {
-  const q = query();
+$('ask-btn').onclick = () => askNow(query());
+function askNow(q) {
   if (q.length > 300) return toast('Вопрос длиннее 300 знаков. Сократите его', true);
   if (q === asked.q && (asked.r || asked.busy)) return openAsk();     // тот же вопрос второй раз не отправляем
   asked = { q, r: null, busy: 0 }; openAsk(); $('ask-form').requestSubmit();
-};
+}
 
 async function openAgreements(keep = 0) {
   const mine = ++ask;
@@ -1044,14 +1162,14 @@ async function openAgreements(keep = 0) {
     return;
   }
   if (mine !== ask) return;
-  const change = (c) => `<li>${esc(c.name)}: ${c.old ? `<s>${esc(c.old)}</s>` : 'не было'} → <b>${esc(c.new || 'не указано')}</b></li>`;
+  const change = (c) => `<li>${esc(c.name)}: ${c.old ? `<s>${say(c.old)}</s>` : 'не было'} → <b>${say(c.new || 'не указано')}</b></li>`;
   const step = (s, prev) => `<li class="step">
     <div class="d"><button class="text-btn" data-meeting="${esc(s.rel)}" data-index="${s.index}">${esc(s.title || 'Встреча без названия')}</button> · ${esc(dayText(s.date))}${s.done ? ' · выполнено' : ''}</div>
     ${s.link === 'maybe' || s.link === 'likely' ? `<div class="maybe"><span>${s.link === 'likely' ? 'ИИ считает, что это та же договорённость. Верно?' : 'Возможно, это та же договорённость.'}</span>
       <button class="btn" data-a="${esc(prev.id)}" data-b="${esc(s.id)}" data-same="1">Та же</button><button class="btn" data-a="${esc(prev.id)}" data-b="${esc(s.id)}">Другая</button></div>` : ''}
-    <div>${s.who ? `<b>${esc(s.who)}</b> — ` : ''}${esc(s.what)}${s.due ? ` <span class="d">(до: ${esc(s.due)})</span>` : ''}</div>
+    <div>${s.who ? `<b>${say(s.who)}</b> — ` : ''}${say(s.what)}${s.due ? ` <span class="d">(до: ${esc(s.due)})</span>` : ''}</div>
     ${prev && s.changes.some(c => c.field !== 'what') ? `<ul class="changes">${s.changes.filter(c => c.field !== 'what').map(change).join('')}</ul>` : ''}
-    <div class="d quote">${s.source ? `${esc(s.source.who)}, ${esc(s.source.at)}: «${esc(s.source.text)}»` : 'Точную реплику в разговоре найти не удалось.'}</div></li>`;
+    <div class="d quote">${s.source ? `${say(s.source.who)}, ${esc(s.source.at)}: «${esc(s.source.text)}»` : 'Точную реплику в разговоре найти не удалось.'}</div></li>`;
   $('sheet').innerHTML = `<div class="wrap set agree"><button class="btn back" id="back">К списку</button><h1>Задачи и договорённости</h1>${tabs('Раздел', TASK_TABS, 'agree')}
     <p class="d lead">Задачи, к которым возвращались на разных встречах. Сравнение идёт на этом компьютере. Выполненной задачу делает только ваша галочка.</p>
     ${data.rejected ? `<div class="maybe"><span class="d">ИИ отсеял: ${data.rejected}</span><button class="btn" id="agree-restore">Вернуть</button></div>` : ''}
@@ -1073,9 +1191,8 @@ async function openAgreements(keep = 0) {
     catch (e) { fail(e); b.disabled = false; }
   });
 }
-$('live-btn').onclick = async () => {
-  try { await api('live/open'); } catch (e) { fail(e); }
-};
+const openLive = () => api('live/open').catch(fail);
+$('live-btn').onclick = openLive;
 
 /* ---------- настройки ---------- */
 const KEYS = [
@@ -1127,7 +1244,7 @@ const OPTS = [
   ['Дополнительно', null, 'record'],
   ['auto_record', 'switch', 'Записывать любую речь', 'Не советуем: включается почти от любого звука.'],
   ['Распознавание речи', null, 'text'],
-  ['language', 'select', 'Язык созвонов', 'Английский и русский вместе: язык определяется сам.||Если на созвоне включён живой перевод, это происходит и без настройки.', [['ru', 'Русский'], ['multi', 'Русский и английский']]],
+  ['language', 'select', 'Язык созвонов', 'Английский и русский вместе: язык определяется сам.||Если на созвоне включён живой перевод, это происходит и без настройки.', [['ru', 'Русский'], ['en', 'Английский'], ['multi', 'Русский и английский']]],
   ['diarization_engine', 'select', 'Чем распознавать', 'Если первый недоступен, работает следующий.', [['deepgram', 'Deepgram, затем Groq'], ['pyannote', 'Groq (бесплатно)']]],
   ['offline_fallback', 'switch', 'Нет интернета — расшифровывать здесь', 'Быстрее, но грубее.||Если выключить, запись дождётся связи: текст будет точнее и с собеседниками по отдельности.'],
   ['Текст и итоги', null, 'text'],
@@ -1159,6 +1276,8 @@ const OPTS = [
   ['Обновления', null, 'app'],
   ['#update'],
   ['check_updates', 'switch', 'Сообщать о новых версиях', 'Раз в сутки программа спрашивает GitHub.||Сама ничего не скачивает и не ставит. В приватном режиме не спрашивает.'],
+  ['Язык', null, 'app'],
+  ['ui_language', 'select', 'Язык программы', 'Меню, сообщения и новые итоги встреч.', [['ru', 'Русский'], ['en', 'English']]],
   ['Запуск', null, 'app'],
   ['autostart', 'switch', 'Запускать вместе с Windows', 'Значок сразу появится в трее.'],
 ];
@@ -1207,14 +1326,14 @@ function wireKeys(after) {
     if (forget) forget.onclick = () => armed(forget, 'Точно?', () => send(''));
   });
 }
-const gb = (n) => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1).replace('.', ',') + ' ГБ' : Math.round(n / 2 ** 20) + ' МБ';
+const gb = (n) => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1).replace('.', EN ? '.' : ',') + ' ГБ' : Math.round(n / 2 ** 20) + ' МБ';
 /* инструменты, которые работают без облака: что дают, сколько весят, скачать или удалить */
 function toolHtml(t) {
   const busy = t.state === 'loading';
   const note = busy ? (t.found ? `Проверяю файлы: ${t.percent} %` : `Скачиваю: ${t.percent} %. Окно можно закрыть, загрузка продолжится.`) : t.error ? esc(t.error)
     : t.installed ? `Занимает ${gb(t.size)}.`
     : t.found ? 'Модель уже есть на этом компьютере, скачивать не нужно.'
-    : `Скачать ${gb(t.size)} с ${esc(t.source)}. В работе займёт около ${String(t.ram).replace('.', ',')} ГБ памяти.${t.tight ? ' Для этого компьютера тяжеловато, лучше модель поменьше.' : ''}`;
+    : `Скачать ${gb(t.size)} с ${esc(t.source)}. В работе займёт около ${dot(t.ram)} ГБ памяти.${t.tight ? ' Для этого компьютера тяжеловато, лучше модель поменьше.' : ''}`;
   return `<div class="tool" data-tool="${t.id}"><div class="top"><b>${esc(t.title)}</b>${t.installed ? '<span class="ok">Установлено</span>' : ''}</div>
     <div class="d">${esc(t.about)}</div>
     <div class="d note${t.error ? ' err' : ''}" role="status">${note}</div>${busy ? `<progress max="100" value="${t.percent}" aria-label="Загрузка"></progress>` : ''}
@@ -1274,7 +1393,7 @@ async function drawUpdate(mine, was = '', got = null) {
     const acts = u.state === 'loading' ? [['cancel', 'Отменить']] : u.state === 'installing' ? [] : u.state === 'ready' ? [['install', 'Обновить']] : u.newer ? [u.can_install ? ['get', 'Скачать'] : ['page', 'Открыть страницу']] : [['check', 'Проверить']];
     const open = box.querySelector('details')?.open, focus = box.contains(document.activeElement) && document.activeElement.matches('[data-up]');
     box.innerHTML = `<span>${u.newer ? 'Вышла версия ' + esc(u.latest) : 'Версия ' + esc(u.current)}</span>
-      <span class="d"><span role="status">${line}</span>${u.error ? `<span class="err"> ${esc(u.error)}</span>` : ''}${u.newer && u.notes ? `<details ${open ? 'open' : ''}><summary>Что нового</summary><div class="notes">${esc(u.notes.split(/\n#+ *Как обновиться/)[0].replace(/^#+ */gm, '').replace(/\*\*/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'))}</div></details>` : ''}</span>
+      <span class="d"><span role="status">${line}</span>${u.error ? `<span class="err"> ${esc(u.error)}</span>` : ''}${u.newer && u.notes ? `<details ${open ? 'open' : ''}><summary>Что нового</summary><div class="notes">${esc(u.notes.split(/\n#+ *\u041a\u0430\u043a \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u044c\u0441\u044f/)[0].replace(/^#+ */gm, '').replace(/\*\*/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'))}</div></details>` : ''}</span>
       ${acts.map(([a, t]) => `<button class="btn${a === 'install' ? ' main' : ''}" type="button" data-up="${a}">${t}</button>`).join('')}`;
     box.querySelectorAll('[data-up]').forEach(b => b.onclick = async () => {
       b.disabled = true;
@@ -1365,14 +1484,14 @@ async function openSettings() {
     cards[pane].at(-1)[1] += type === 'terms' ? `<div class="opt wide"><label for="s-${k}">${t}</label>${about(d)}${control(k, type, ch)}</div>` : `<label class="opt"><span>${t}</span>${about(d)}${control(k, type, ch)}</label>`;
   }
   const panes = Object.fromEntries(Object.entries(cards).map(([id, list]) => [id, list.map(([t, b]) => t === 'Дополнительно' ? more('more-' + id, t, b) : card(t, b)).join('')]));
-  const SAY = { ok: 'Готово', warn: 'Работает не всё', bad: 'Нужно настроить' };
+  const SAY = { ok: 'Всё готово', warn: 'Работает не всё', bad: 'Нужно настроить' };
   panes.access = card('Что уже работает', SET_TABS.filter(t => ready[t[0]]).map(([id, name, , tone, icon]) => { const [st, text, to, act] = ready[id];
       return `<div class="opt fn" style="--tone:var(${tone})"><i class="tile"><svg class="i"><use href="#i-${icon}"/></svg></i><span>${name} <span class="st ${st}">${SAY[st]}</span></span><span class="d">${text}</span>${to ? `<button class="btn" type="button" data-spot="${to}">${act}</button>` : ''}</div>`; }).join('')
       + '<div class="opt"><span>Проверить всё</span><span class="d">Звук, ключи, лимит и модели. В облако уходит только проверка ключей.</span><button class="btn" id="check-go">Проверить</button></div><div id="check" aria-live="polite"></div>')
     + card('Ключи', keyHtml(s.keys, KEYS.filter(k => s.local || k[0] !== 'hf_token')), 'acc-keys')
     + card('Если сервисы не открываются', `<div class="opt"><span>Открываются ли Groq и Deepgram из вашей сети</span><span class="d" id="reach" role="status">Ключи для проверки не нужны.</span><button class="btn" id="reach-go">Проверить</button></div>
-    <label class="opt"><span>Использовать системный прокси</span><span class="d">Включите, если сеть их закрывает: запросы пойдут через сервер Itogo. Ключи и разговоры серверу не видны.</span>${control('use_relay', 'switch')}</label>
-    <form id="relay-form" class="line" ${s.use_relay || !s.relay_code ? 'hidden' : ''}><input class="field" id="relay-code" type="password" autocomplete="off" spellcheck="false" aria-label="Код доступа к системному прокси" placeholder="${s.relay_code ? 'Код сохранён. Вставьте новый, чтобы заменить' : 'Код доступа, начинается с itogo-'}"><button class="btn" type="submit">Сохранить</button></form>
+    <label class="opt"><span>Использовать системный прокси</span><span class="d">Включите, если сеть их закрывает: запросы пойдут через сервер Itogo. Ключи и разговоры серверу не видны. Нужен код доступа, его выдаёт владелец сервера.</span>${control('use_relay', 'switch')}</label>
+    <details class="own-proxy" ${s.relay_ready ? '' : 'open'}><summary>Ввести личный код доступа</summary><form id="relay-form" class="line"><input class="field" id="relay-code" type="password" autocomplete="off" spellcheck="false" aria-label="Код доступа к системному прокси" placeholder="${s.relay_code ? 'Код сохранён. Вставьте новый, чтобы заменить' : 'Код доступа, начинается с itogo-'}"><button class="btn" type="submit">Сохранить</button>${s.relay_code ? '<button class="btn" type="button" id="relay-drop">Убрать код</button>' : ''}</form></details>
     <details class="own-proxy" id="own-proxy" ${s.cloud_proxy ? 'open' : ''}><summary>Указать прокси вручную</summary><form id="cloud-form"><label class="d" for="cloud-proxy">Если адрес дал ваш администратор. Обычно поле остаётся пустым: программа сама берёт настройки сети из Windows. Адрес без логина и пароля.</label>
       <div class="line"><input class="field" id="cloud-proxy" autocomplete="off" placeholder="http://proxy.local:18080" value="${esc(s.cloud_proxy || '')}">
       <button class="btn" type="submit">Сохранить</button></div></form></details>`, 'acc-net')
@@ -1381,7 +1500,7 @@ async function openSettings() {
     + card('Остаток лимитов', '<div id="quota-box"></div>');
   panes.app += card('Знакомство', '<div class="opt"><span>Что умеет программа</span><span class="d">Короткий показ главных функций.</span><button class="btn" id="s-tour">Посмотреть</button></div>')
     + card('О программе', `<div class="about">${MARK}<div><b>Itogo</b> · Версия ${esc(s.version)}
-      <div class="d">Запись встреч и голосовой ввод для Windows</div></div></div>`);
+      <div class="d">Запись встреч и голосовой ввод для Windows</div></div></div>${s.support ? `<div class="opt"><span>Поддержать проект</span><span class="d">Itogo бесплатная. Если она экономит вам время, можно отблагодарить автора любой суммой.</span><button class="btn" id="s-support">Поддержать</button></div>` : ''}`);
   const missing = KEYS.slice(0, 2).filter(k => !s.keys[k[0]].set).map(k => k[1]);
   const nav = ([id, name, , tone, icon]) => { const bad = id === 'access' ? !s.privacy_mode && missing.length === 2 && !s.can_transcribe : ready[id]?.[0] === 'bad';
     return `<button type="button" data-tab="${id}" style="--tone:var(${tone})"><i class="tile"><svg class="i"><use href="#i-${icon}"/></svg></i><span>${name}${bad ? '<small>Нужно настроить</small>' : ''}</span></button>`; };
@@ -1402,6 +1521,7 @@ async function openSettings() {
   $('back').onclick = home;
   nextQuotaUpdate = 0; refreshQuotas();
   $('s-tour').onclick = () => Tour.open();
+  if ($('s-support')) $('s-support').onclick = () => api('support').catch(fail);
   $('sheet').querySelectorAll('.set-nav [data-tab]').forEach(b => b.onclick = () => showTab(b.dataset.tab));
   $('sheet').querySelectorAll('[data-spot]').forEach(b => b.onclick = () => goSpot(b.dataset.spot));
   if ($('s-forget')) $('s-forget').onclick = () => armed($('s-forget'), 'Точно?', () => api('voices/forget').then(openSettings, fail));
@@ -1410,8 +1530,8 @@ async function openSettings() {
     const out = $('reach'), b = $('reach-go'); b.disabled = true; out.className = 'd'; out.textContent = 'Проверяю…';
     try {
       const { services, proxy, relay } = await api('cloud/check'), bad = services.filter(x => x.state !== 'ok');
-      const say = { ok: 'открывается', denied: 'отказывает этой сети или стране', closed: 'не открывается, похоже, закрыт в сети', trouble: 'сейчас отвечает с ошибкой, повторите позже', code: 'недоступен: код доступа не принят' };
-      out.textContent = services.map(x => `${x.name} ${say[x.state]}`).join('. ') + '.' + (!bad.length ? (relay ? ' Через системный прокси.' : '') : relay ? (bad.some(x => x.state === 'code') ? ' Попросите новый код.' : ' Системный прокси не отвечает или закрыт в вашей сети.') : proxy ? ' Проверьте указанный прокси.'
+      const say = { ok: 'открывается', denied: 'отказывает этой сети или стране', closed: 'не открывается, похоже, закрыт в сети', trouble: 'сейчас отвечает с ошибкой, повторите позже', code: 'недоступен: код доступа не принят', busy: 'недоступен: прокси занят или исчерпан лимит на сегодня' };
+      out.textContent = services.map(x => `${x.name} ${say[x.state]}`).join('. ') + '.' + (!bad.length ? (relay ? ' Через системный прокси.' : '') : relay ? (bad.some(x => x.state === 'busy') ? ' Попробуйте позже.' : bad.some(x => x.state === 'code') ? ' Обновите программу или попросите новый код.' : ' Системный прокси не отвечает или закрыт в вашей сети.') : proxy ? ' Проверьте указанный прокси.'
         : bad.some(x => x.state !== 'trouble') ? ' Включите «Использовать системный прокси». Или покажите это администратору: программе нужны api.groq.com и api.deepgram.com, порт 443.' : '');
       out.classList.toggle('err', !!bad.length);
     } catch (e) { out.textContent = e.message; out.classList.add('err'); }
@@ -1424,6 +1544,7 @@ async function openSettings() {
     if (!code) return $('relay-code').focus();
     try { await api('settings', { relay_code: code, use_relay: true }); toast('Системный прокси включён'); input.value = ''; if (mine === ask) openSettings(); } catch (err) { fail(err); }
   };
+  if ($('relay-drop')) $('relay-drop').onclick = () => api('settings', { relay_code: '' }).then(() => { toast('Личный код убран'); if (mine === ask) openSettings(); }, fail);
   $('cloud-form').onsubmit = async event => {
     event.preventDefault();
     try {
@@ -1448,10 +1569,9 @@ async function openSettings() {
   follow();
   $('sheet').querySelectorAll('[data-hotkey]').forEach(b => wireHotkey(b, b.textContent, b.dataset.hotkey));
   $('sheet').querySelectorAll('[data-k]').forEach(el => el.onchange = async () => {
-    if (el === relay) $('relay-form').hidden = el.checked && s.relay_code;
-    if (el === relay && el.checked && !s.relay_code) { el.checked = false; $('relay-code').focus(); return toast('Вставьте код доступа, его выдаёт владелец сервера'); }
+    if (el === relay && el.checked && !s.relay_ready) { el.checked = false; $('relay-code').focus(); return toast('Вставьте код доступа, его выдаёт владелец сервера'); }
     const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value;
-    try { await api('settings', { [el.dataset.k]: v }); toast('Сохранено'); el.defaultValue = el.value; follow(); if (['privacy_mode', 'diarization_engine', 'ai_enabled', 'ai_summary'].includes(el.dataset.k) && mine === ask) openSettings(); } catch (e) { fail(e); openSettings(); }
+    try { await api('settings', { [el.dataset.k]: v }); if (el.dataset.k === 'ui_language') return location.reload(); toast('Сохранено'); el.defaultValue = el.value; follow(); if (['privacy_mode', 'diarization_engine', 'ai_enabled', 'ai_summary'].includes(el.dataset.k) && mine === ask) openSettings(); } catch (e) { fail(e); openSettings(); }
   });
 }
 $('update-row').onclick = () => settingsAt('app');
@@ -1576,28 +1696,84 @@ $('vimport-form').onsubmit = async (ev) => {
 $('vimport-x').onclick = $('vimport-cancel').onclick = () => $('vimport').close();
 $('dict-btn').onclick = () => $('dict-btn').getAttribute('aria-pressed') === 'true' ? home() : openDictionary();
 
-async function home() {
-  setPressedView();
-  document.body.classList.remove('reading');
-  if (entries.length) { openEntry(entries[0].rel, { auto: true }); return; }
+let homeStale = false;                              // журнал изменился, а главная ещё старая
+const atHome = () => $('home-btn').getAttribute('aria-pressed') === 'true';
+async function home({ quiet } = {}) {               // quiet — обновление само, без нажатия
+  const again = atHome(), top = again ? $('sheet').scrollTop : 0;
+  homeStale = false; selected = null; renderEntries(); setPressedView('home-btn');
+  if (!again) document.body.classList.remove('reading');
+  if (entries.length) { await homePage(top, quiet); return; }
   const mine = ++ask, s = await api('settings', null, 'GET').catch(() => null);
   if (mine !== ask) return;
   if (s && !s.privacy_mode && !s.keys.deepgram_api_key.set && !s.keys.groq_api_key.set) {
     blank('Подключите распознавание', 'Нужен хотя бы один ключ. Он хранится только на этом компьютере.', keyHtml(s.keys, KEYS.slice(0, 2)));
     document.body.classList.add('reading'); wireKeys(home);
   } else blank('Запишите первую встречу', 'Начните созвон, и программа сама предложит запись. Или нажмите «Записать встречу».',
-    '<div><button class="btn" id="blank-tour">Что умеет программа</button></div>');
+    '<div class="go"><button class="btn" id="blank-file">Расшифровать свой файл</button> <button class="btn" id="blank-tour">Что умеет программа</button></div>');
   if ($('blank-tour')) $('blank-tour').onclick = () => Tour.open();
+  if ($('blank-file')) $('blank-file').onclick = () => $('import-file').click();
 }
+// человек печатает вопрос или ходит по блокам с клавиатуры: само не перерисовываем
+const homeBusy = () => !!$('sheet').querySelector(':focus-visible') || !!$('home-q')?.value.trim();
+async function homePage(top, quiet) {
+  const mine = ++ask, get = (path) => api(path, null, 'GET').catch(() => null);
+  const [data, s, tools, said] = await Promise.all([get('home'), get('settings'), get('tools'), get('dictation/history')]);
+  if (mine !== ask) return;
+  if (quiet && homeBusy()) { homeStale = true; return; }
+  stopPlayback(); $('sheet').onscroll = null;
+  const ready = s ? readiness(s, tools) : {}, agreed = data?.agreed || [], project = data?.project;
+  const asks = [project && `Что решили по проекту «${project}»?`, 'Какую цену называли последней?', 'Какие сроки поставки обсуждали?'].filter(Boolean);
+  const tile = (id, ic, tone, title, text, need) => `<button type="button" class="fn-tile" data-do="${id}" style="--tone:var(${tone})">
+    <i class="tile">${icon(ic)}</i><span><b>${title}</b><small ${need ? 'class="need-it"' : ''}>${need ? esc(need[3]) : text}</small></span></button>`;
+  const bad = (id) => ready[id]?.[0] === 'bad' ? ready[id] : null;
+  const words = said?.on ? said.items.slice(0, 5) : [];
+  $('sheet').innerHTML = `<div class="wrap home"><button class="btn back" id="back">К списку</button>
+    <form class="home-ask" id="home-ask"><h1>Спросите о прошлых созвонах</h1>
+      <div class="ask-line">${icon('spark')}<input id="home-q" maxlength="300" autocomplete="off" aria-label="Вопрос по всем созвонам" placeholder="Например, на чём остановились с поставщиком"><button class="btn main">Спросить</button></div>
+      <div class="tries">${asks.map(q => `<button type="button" data-try="${esc(q)}">${esc(q)}</button>`).join('')}</div></form>
+    <div class="tiles">
+      ${tile('live', 'lang', '--l4', 'Живой перевод', 'Английский созвон по-русски', bad('translate'))}
+      ${tile('dictation', 'keys', '--l0', 'Диктовка', s ? `${esc(s.hotkey_label)} в любой программе` : 'Говорите, а текст печатается', bad('dictation'))}
+      ${tile('file', 'file', '--l3', 'Расшифровать файл', 'Аудио или видео, можно перетащить', bad('text'))}
+      ${tile('brief', 'prep', '--l2', 'Подготовка к созвону', 'Вспомнить решения и обещания')}</div>
+    <div class="blocks">
+      <section class="block"><h2>О чём договорились</h2>${agreed.length ? `<div class="last">${agreed.map(x =>
+        `<button type="button" data-open="${esc(x.rel)}"><span>${markFigures(x.line, x.figures)}</span><small>${esc([x.title || 'Встреча без названия', dayText(x.date)].join(' · '))}</small></button>`).join('')}</div>`
+        : `<p class="d">${data ? 'Здесь появятся решения из созвонов: цены, сроки, условия.' : 'Не удалось загрузить решения.'}</p>`}</section>
+      <section class="block"><h2>Последние диктовки</h2>
+        ${words.length ? `<ul class="words">${words.map((x, i) => `<li><span>${esc(x.text)}</span><small>${esc(dayText(x.at))}, ${esc(x.at.slice(11))}${x.inserted ? '' : ' · <b>Не вставлено</b>'}</small>
+          <button class="btn" type="button" data-copy="${i}">Скопировать</button></li>`).join('')}</ul><button class="quiet" type="button" id="words-all">Все диктовки</button>`
+        : said && !said.on ? '<p class="d">История диктовок выключена. Её можно включить в настройках.</p>'
+        : `<p class="d">${s ? `Нажмите ${esc(s.hotkey_label)} в любой программе и говорите. ` : ''}Текст появится и здесь, даже если не вставился в поле.</p>`}</section></div></div>`;
+  $('sheet').scrollTop = top;
+  $('back').onclick = () => document.body.classList.remove('reading');
+  $('home-ask').onsubmit = (e) => { e.preventDefault(); const q = $('home-q').value.trim(); q ? askNow(q) : $('home-q').focus(); };
+  const DO = { live: openLive, dictation: () => settingsAt('dictation'), file: pickFile, brief: () => openBrief() };
+  const NEED = { live: 'translate', dictation: 'dictation', file: 'text' };
+  $('sheet').querySelectorAll('[data-try]').forEach(b => b.onclick = () => { $('home-q').value = b.dataset.try; $('home-q').focus(); });      // отправляет сам человек: запрос тратит лимит
+  $('sheet').querySelectorAll('[data-do]').forEach(b => b.onclick = async () => {
+    const need = bad(NEED[b.dataset.do]);
+    if (!need) return DO[b.dataset.do]();
+    setPressedView(); await openSettings();
+    if ($('sheet').querySelector('.set-nav')) goSpot(need[2]);
+  });
+  $('sheet').querySelectorAll('[data-open]').forEach(b => b.onclick = () => openEntry(b.dataset.open));
+  $('sheet').querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copyIt(words[+b.dataset.copy].text));
+  if ($('words-all')) $('words-all').onclick = () => { pastTab = 'said'; openPast(); };
+}
+// вернулись в окно: диктовки могли добавиться, а журнал встреч при этом не менялся
+addEventListener('focus', () => { if (atHome() && entries.length && !homeBusy()) home({ quiet: true }); });
+$('rail-home').onclick = () => $('home-btn').click();
+$('home-btn').onclick = async () => { await home(); if (entries.length && atHome()) document.body.classList.add('reading'); };
 
 /* ---------- опрос ---------- */
 async function loadEntries(force) {
   try {
-    const list = await api('journal', null, 'GET'), key = JSON.stringify(list), first = lastEntries === null;
-    if (force || key !== lastEntries) {
-      lastEntries = key; entries = list; renderEntries(); scheduleSearch(0);
+    const list = await api('journal', null, 'GET'), key = JSON.stringify(list), first = lastEntries === null, changed = key !== lastEntries;
+    if (force || changed) {
+      homeStale ||= changed; lastEntries = key; entries = list; renderEntries(); scheduleSearch(0);
     }
-    if (first && !ask) home();
+    if (first ? !ask : homeStale && atHome() && !homeBusy()) home({ quiet: !first });
   } catch (e) { /* программа перезапускается — спросим снова */ }
 }
 async function tick() {
@@ -1613,7 +1789,8 @@ async function tick() {
     const moved = (aiState.renamed || {})[selected];
     if (moved) selected = moved;
     if (moved || before.working.includes(selected) !== aiState.working.includes(selected) || before.errors[selected] !== aiState.errors[selected]) {
-      await loadEntries(true); openEntry(selected);
+      const was = selected;
+      await loadEntries(true); if (selected === was) openEntry(was);
     }
   } catch (e) { /* то же */ }
 }

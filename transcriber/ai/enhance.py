@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..atomic import write_text
 from ..cleanup import HALLUCINATIONS, norm_tokens
+from ..i18n import answer_in, cleaning
 from ..journal import (clean_title, parse_frontmatter, rename_file, replace_speaker_names,
                        set_title, track_entry)
 from ..tasks import merge_tasks, read_tasks, task_line
@@ -125,7 +126,7 @@ def clean_turns(turns: list[Turn], chat, glossary: list[str],
     """
     ready = {} if ready is None else ready
     turns = [t for t in turns if not _is_junk(t.text)]
-    system = CLEAN_PROMPT.format(glossary=", ".join(glossary) or "как в исходнике")
+    system = cleaning(CLEAN_PROMPT).format(glossary=", ".join(glossary) or "как в исходнике")
     texts = [t.text for t in turns]
     failed = 0
     for idx in _chunks(turns):
@@ -190,7 +191,7 @@ def _norm_summary(d: dict) -> dict:
 
 def summarize(turns: list[Turn], chat, glossary: list[str] | None = None) -> dict | None:
     text = _as_text(turns)
-    system = SUMMARY_PROMPT + (f"\n\nИмена и термины пиши так: {', '.join(glossary)}."
+    system = answer_in(SUMMARY_PROMPT) + (f"\n\nИмена и термины пиши так: {', '.join(glossary)}."
                                if glossary else "")
     if len(text) < MIN_SUMMARY_CHARS:
         return None
@@ -205,7 +206,7 @@ def summarize(turns: list[Turn], chat, glossary: list[str] | None = None) -> dic
                                    {"role": "user", "content": p}])) for p in parts]
     if len(results) == 1:
         return results[0]
-    return _norm_summary(chat([{"role": "system", "content": MERGE_PROMPT},
+    return _norm_summary(chat([{"role": "system", "content": answer_in(MERGE_PROMPT)},
                                {"role": "user", "content": json.dumps(results, ensure_ascii=False)}]))
 
 
@@ -368,7 +369,7 @@ def name_file(path: Path, chat) -> Path:
             if parse_frontmatter(md).get("title"):
                 return path
         body = md.split("\n---", 1)[-1].split("## Разговор")[0][:6000]
-        title = clean_title(_tidy(chat([{"role": "system", "content": TITLE_PROMPT},
+        title = clean_title(_tidy(chat([{"role": "system", "content": answer_in(TITLE_PROMPT)},
                                         {"role": "user", "content": body}]).get("title") or ""))
         with entry.locked() as path:
             latest = path.read_text(encoding="utf-8")

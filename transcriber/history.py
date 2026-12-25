@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from .i18n import tr
 from .atomic import write_text
 
 KEEP_SAID = 200
@@ -126,7 +127,7 @@ def live_markdown(got: dict) -> str:
     """Тот же вид, что у встречи: из него собираются текст и Word."""
     turns = "".join(f"\n**Собеседник** ({x['at'] // 60:.0f}:{x['at'] % 60:02.0f})\n\n"
                     f"{x['text']}{' — ' + x['ru'] if x['ru'] else ''}\n" for x in got["lines"])
-    return f"---\ntitle: Живой перевод\ndate: {got['date']}\n---\n{turns}"
+    return f"---\ntitle: {tr('Живой перевод')}\ndate: {got['date']}\n---\n{turns}"
 
 
 def delete_live(cfg, id: str) -> bool:

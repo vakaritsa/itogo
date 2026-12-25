@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import threading
 
-from . import keys, voices, winshell
+from . import brand, i18n, keys, voices, winshell
 from .cloud import validate_proxy
 from .config import save_config
 from .hotkeys import HotkeyError, chosen, parse
+from . import relay
 from .relay import parse as parse_access, tidy
 from .local_tools import WHISPER, can_transcribe, can_voice
 
@@ -27,7 +28,8 @@ FIELDS = {
     "dictation_cleanup": ("root", bool, None),
     "dictation_auto_insert": ("root", bool, None),
     "dictation_format": ("root", bool, None),
-    "language": ("root", str, ("ru", "multi")),
+    "ui_language": ("root", str, ("ru", "en")),
+    "language": ("root", str, ("ru", "en", "multi")),
     "offline_model": ("root", str, tuple(WHISPER)),
     "offline_fallback": ("root", bool, None),
     "live_terms": ("root", str, None),
@@ -43,6 +45,8 @@ FIELDS = {
     "voice_names": ("root", bool, None),
     "check_updates": ("root", bool, None),
     "seen_hints": ("root", str, None),
+    "side_width": ("root", int, range(270, 641)),
+    "side_folded": ("root", bool, None),
 }
 
 
@@ -71,12 +75,16 @@ def read(state, autostart_fn=None) -> dict:
         out["autostart"] = None
     from . import __version__
     out["version"] = __version__
+    out["support"] = bool(brand.SUPPORT_URL)
     edit = getattr(state.cfg, "dictation_edit_hotkey", "")
     out["edit_hotkey_label"] = chosen(edit).label if edit else "Выключено"
     english = getattr(state.cfg, "dictation_english_hotkey", "")
     out["english_hotkey_label"] = chosen(english).label if english else "Выключено"
     out["hotkey_label"] = chosen(getattr(state.cfg, "dictation_hotkey", "")).label
+    for name in ("hotkey", "edit_hotkey", "english_hotkey"):
+        out[name + "_label"] = i18n.tr(out[name + "_label"])
     out["output_dir"] = str(ao.root)
+    out["relay_ready"] = bool(relay.code_of(state.cfg))
     out["relay_code"] = bool(out["relay_code"])      # сам код наружу не отдаём
     out["keys"] = keys.public(state.cfg)
     out["voices"] = voices.known()
@@ -110,9 +118,9 @@ def _apply(state, changes: dict, save_fn, set_autostart_fn, autostart_fn) -> dic
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
         changes = {**changes, "relay_code": "".join(changes["relay_code"].split())}
-    if changes.get("relay_code") == "":
+    if changes.get("relay_code") == "" and not relay.PUBLIC_CODE:
         changes = {**changes, "use_relay": False}
-    if changes.get("use_relay") and not changes.get("relay_code", getattr(state.cfg, "relay_code", "")):
+    if changes.get("use_relay") and not (changes.get("relay_code", getattr(state.cfg, "relay_code", "")) or relay.PUBLIC_CODE):
         raise SettingsError("Сначала вставьте код доступа.")
     hotkeys = ("dictation_hotkey", "dictation_edit_hotkey", "dictation_english_hotkey")
     for name in hotkeys:
@@ -150,6 +158,10 @@ def _apply(state, changes: dict, save_fn, set_autostart_fn, autostart_fn) -> dic
         if name == "autostart":
             continue
         setattr(_target(state, name), name, value)
+    if "ui_language" in changes:
+        i18n.use(changes["ui_language"])
+        if getattr(state, "on_language", None):
+            state.on_language()
     if {"use_relay", "relay_code", "cloud_proxy"} & set(changes):
         tidy(state.cfg)
     if changes.get("privacy_mode") and getattr(state, "dictation", None):

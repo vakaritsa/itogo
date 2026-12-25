@@ -6,7 +6,7 @@
 <title>{{ name }}</title>
 <style>{% include "panel.css" %}{% include "tour.css" %}</style>
 </head>
-<body data-s="idle"{% if intro %} data-intro{% endif %}{% if tour %} data-tour{% endif %}>
+<body data-s="idle" class="{{ 'folded' if side_folded }}" style="--side-w:{{ side_width }}px"{% if intro %} data-intro{% endif %}{% if tour %} data-tour{% endif %}>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <symbol id="i-search" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 4 4"/></symbol>
   <symbol id="i-key" viewBox="0 0 18 18"><circle cx="6" cy="12" r="3.5"/><path d="M8.5 9.5 15.5 2.500M12 6l2.5 2.5"/></symbol>
@@ -29,21 +29,27 @@
   <symbol id="i-prev" viewBox="0 0 18 18"><path d="m11 4-5 5 5 5"/></symbol>
   <symbol id="i-clock" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5"/><path d="M9 5.2V9l2.6 1.7"/></symbol>
   <symbol id="i-next" viewBox="0 0 18 18"><path d="m7 4 5 5-5 5"/></symbol>
+  <symbol id="i-home" viewBox="0 0 18 18"><path d="M2.500 8.500 9 3l6.500 5.500M4.500 7.500V15h9V7.500"/></symbol>
+  <symbol id="i-fold" viewBox="0 0 18 18"><rect x="2" y="3" width="14" height="12" rx="2.500"/><path d="M7 3v12M12.500 7 10.500 9l2 2"/></symbol>
+  <symbol id="i-unfold" viewBox="0 0 18 18"><rect x="2" y="3" width="14" height="12" rx="2.500"/><path d="M7 3v12M10.500 7l2 2-2 2"/></symbol>
+  <symbol id="i-call" viewBox="0 0 18 18"><rect x="1.500" y="4.500" width="10" height="9" rx="2"/><path d="m11.500 8 5-2.500v7l-5-2.500"/></symbol>
   <symbol id="i-close" viewBox="0 0 18 18"><path d="m4.5 4.5 9 9M13.5 4.5l-9 9"/></symbol>
 </defs></svg>
 
 <nav class="side" aria-label="Встречи">
   <div class="brand">{% include "_mark.html" %}<b>{{ name }}</b>
     <button class="nav square" id="tour-btn" title="Что умеет программа" aria-label="Что умеет программа"><svg class="i"><use href="#i-help"/></svg></button>
+    <button class="nav square" id="fold" title="Свернуть список" aria-label="Свернуть список"><svg class="i"><use href="#i-fold"/></svg></button>
   </div>
   <div class="rec" id="rec">
     <button class="btn main start" data-kind="meeting" title="Ваш микрофон и звук компьютера"><i></i>Записать встречу</button>
-    <button class="btn main ways" id="ways" aria-label="Другие способы записи" title="Другие способы записи" aria-expanded="false" aria-controls="ways-menu"><svg class="i"><use href="#i-down"/></svg></button>
+    <button class="btn main ways" id="ways" aria-label="Ещё: микрофон, перевод, файл" title="Ещё: микрофон, перевод, файл" aria-expanded="false" aria-controls="ways-menu"><svg class="i"><use href="#i-down"/></svg></button>
     <div class="ways-menu" id="ways-menu" hidden>
       <button data-kind="mic"><svg class="i"><use href="#i-mic"/></svg><span><b>Только микрофон</b><small>Разговор рядом или телефон на громкой связи</small></span></button>
+      <button id="live-btn"><svg class="i"><use href="#i-lang"/></svg><span><b>Живой перевод</b><small>Английский созвон по-русски</small></span></button>
       <button id="import"><svg class="i"><use href="#i-file"/></svg><span><b>Расшифровать файл</b><small>Голосовое, диктофон, запись созвона</small></span></button>
     </div>
-    <input type="file" id="import-file" accept="audio/*,video/*,.ogg,.oga,.opus,.m4a,.mp3,.wav,.webm,.mp4" hidden>
+    <input type="file" id="import-file" multiple accept="audio/*,video/*,.ogg,.oga,.opus,.m4a,.mp3,.wav,.webm,.mp4" hidden>
   </div>
   <div class="live" id="live" hidden>
     <div class="what" id="live-what"></div>
@@ -52,8 +58,8 @@
     <div class="levels"><b>Вы</b><span><i id="lv-mic"></i></span><b id="lv-sys-l">Собеседники</b><span id="lv-sys-b"><i id="lv-sys"></i></span></div>
   </div>
   <div class="notice" id="notice" role="status"></div>
-  <button class="translate" id="live-btn"><svg class="i"><use href="#i-lang"/></svg><span><b>Живой перевод</b><small>Английский созвон по-русски</small></span></button>
   <div class="library-nav">
+    <button class="nav" id="home-btn" aria-pressed="false"><svg class="i"><use href="#i-home"/></svg>Главная</button>
     <button class="nav" id="brief-btn" aria-pressed="false"><svg class="i"><use href="#i-prep"/></svg>Подготовка к созвону</button>
     <button class="nav" id="overview-btn" aria-pressed="false"><svg class="i"><use href="#i-tasks"/></svg>Задачи и договорённости</button>
     <button class="nav" id="history-btn" aria-pressed="false"><svg class="i"><use href="#i-clock"/></svg>История</button></div>
@@ -67,6 +73,19 @@
     <button class="nav square" id="folder" title="Открыть папку с записями" aria-label="Папка с записями"><svg class="i"><use href="#i-folder"/></svg></button>
   </div>
 </nav>
+<div class="siderail" role="toolbar" aria-label="Свёрнутый список">
+  <button class="nav square" id="unfold" title="Развернуть список" aria-label="Развернуть список"><svg class="i"><use href="#i-unfold"/></svg></button>
+  <button class="nav square" id="rail-home" title="Главная" aria-label="Главная"><svg class="i"><use href="#i-home"/></svg></button>
+  <button class="nav square sr-rec" id="rail-rec" title="Начать запись" aria-label="Начать запись" aria-expanded="false" aria-controls="rail-menu"><i></i></button>
+  <div class="sr-live" id="rail-live" hidden><i></i><span id="rail-clock">0:00</span>
+    <button id="rail-pause" title="Пауза" aria-label="Пауза"></button><button id="rail-stop" title="Остановить" aria-label="Остановить">■</button></div>
+  <button class="sr-note" id="rail-note" hidden></button>
+  <div class="ways-menu sr-menu" id="rail-menu" hidden>
+    <button data-kind="meeting"><svg class="i"><use href="#i-call"/></svg><span><b>Записать встречу</b><small>Ваш микрофон и звук компьютера</small></span></button>
+    <button data-kind="mic"><svg class="i"><use href="#i-mic"/></svg><span><b>Только микрофон</b><small>Разговор рядом или телефон на громкой связи</small></span></button>
+  </div>
+</div>
+<div class="grip" id="grip" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Ширина списка" aria-valuemin="270" aria-valuemax="640" title="Потяните, чтобы изменить ширину. Двойной щелчок вернёт обычную"></div>
 <main class="sheet" id="sheet"></main>
 
 <dialog id="share" aria-labelledby="share-t"><div class="sh">
@@ -102,6 +121,7 @@
 </form></dialog>
 {% include "_tour.html" %}
 <template id="intro-tpl"><div class="intro" role="img" aria-label="{{ name }}">{% include "_pen.html" %}</div></template>
+<div class="drop-here" id="drop-here" hidden><div><svg class="i"><use href="#i-file"/></svg><b>Отпустите, и начнётся расшифровка</b></div></div>
 <div class="toast" id="toast" role="status"></div>
 <template id="mark-tpl">{% include "_mark.html" %}</template>
 <script>{% include "panel.js" %}{% include "tour.js" %}</script>
